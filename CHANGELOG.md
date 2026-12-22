@@ -2,6 +2,24 @@
 
 All notable changes to NEOSADA Rig Tools are documented in this file.
 
+## [0.3.0 Stages 1-4] - Unreleased
+
+### Added
+- Added read-only `--analyze` text and JSON reports with errors, warnings, and informational findings.
+- Added hierarchy metrics, isolated-root notices, configurable parent-child proportions, naming-convention-based symmetry pairing, optional position checks, and rotation-limit diagnostics.
+- Added tests for each Stage 1 analyzer feature and CLI output while retaining all 47 v0.2 tests.
+- Added animation diagnostics for angular/coordinate jumps, timing intervals, track duration coverage, joint-limit recommendations, and loop candidates/discontinuities.
+- Added read-only optional keyframe positions and clip loop metadata support without changing the v1 validator schema.
+- Added tests for Stage 2 timing, jump, limit reuse, loop handling, and CLI immutability.
+- Added optional mesh and skin-weight diagnostics for bindings, missing bones, unbound vertices, malformed influences, and configurable weight-sum tolerance without claiming visual deformation.
+- Added validated JSON analysis profiles and skeleton compatibility analysis with exact-name or explicit bone mapping, hierarchy checks, and sampled animation checks against available target rotation limits.
+- Expanded automated coverage to 92 tests across skeleton, animation, mesh, profile, and compatibility diagnostics.
+- Documented the optional mesh extension, profile format, comparison CLI/API, and diagnostic limitations.
+
+### Compatibility
+- Kept JSON format v1, the existing validator and repair APIs, CLI exit behavior, and `--fix` behavior unchanged.
+- Added no third-party dependencies and did not modify the MIT license or NEOSADA copyright.
+
 ## [0.2.0] - 2026-12-22
 
 ### Added
