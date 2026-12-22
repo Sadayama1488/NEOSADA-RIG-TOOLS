@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from rig_tools import Issue, fix_data, validate
+from rig_tools import Issue, analyze, fix_data, validate
 
 HERE = Path(__file__).resolve().parent
 
@@ -524,6 +524,195 @@ class RigTests(unittest.TestCase):
                 capture_output=True, text=True,
             )
             self.assertEqual(run.returncode, 2)
+
+    def test_analysis_maps_existing_validation_errors_without_duplicate_checks(self):
+        self.data['bones'][0]['length'] = -1
+        result = analyze(self.data)
+        matches = [
+            item for item in result.diagnostics
+            if item.path == 'bones[0].length' and item.code == 'validation_error'
+        ]
+        self.assertEqual(len(matches), 1)
+        self.assertEqual(matches[0].severity, 'error')
+        self.assertIn('finite, non-negative', matches[0].recommendation)
+
+    def test_analysis_reports_cycles_and_root_metrics(self):
+        self.data['bones'][0]['parent'] = 'forearm'
+        result = analyze(self.data)
+        self.assertTrue(any('cycle:' in item.reason for item in result.diagnostics))
+        self.assertEqual(result.summary['bones'], 3)
+        self.assertEqual(result.summary['edges'], 3)
+
+    def test_analysis_reports_isolated_bones_and_multiple_roots(self):
+        self.data['bones'].append({'name': 'prop', 'parent': None, 'length': 0.1})
+        result = analyze(self.data)
+        self.assertEqual(result.summary['roots'], 2)
+        self.assertTrue(any(item.code == 'isolated_bone' and item.path == 'bones[3]'
+                            for item in result.diagnostics))
+        self.assertTrue(any(item.code == 'hierarchy_summary' for item in result.diagnostics))
+
+    def test_analysis_reports_depth_and_complexity(self):
+        result = analyze(self.data, max_depth=1)
+        self.assertEqual(result.summary['edges'], 2)
+        self.assertEqual(result.summary['max_depth'], 2)
+        self.assertEqual(result.summary['max_children'], 1)
+        self.assertTrue(any(item.code == 'hierarchy_depth_exceeded' for item in result.diagnostics))
+        self.assertEqual(analyze(self.data, max_depth=2).summary['max_depth'], 2)
+
+    def test_analysis_configurable_proportion_thresholds(self):
+        self.data['bones'][0]['length'] = 0.01
+        default_result = analyze(self.data)
+        relaxed_result = analyze(self.data, max_parent_child_ratio=50)
+        self.assertTrue(any(item.code == 'proportion_outlier' for item in default_result.diagnostics))
+        self.assertFalse(any(item.code == 'proportion_outlier' for item in relaxed_result.diagnostics))
+        self.assertIn('stylized rig', next(
+            item.recommendation for item in default_result.diagnostics
+            if item.code == 'proportion_outlier'
+        ))
+
+    def test_analysis_invalid_optional_coordinates_are_errors(self):
+        self.data['bones'][1]['position'] = [0, float('nan'), 1]
+        result = analyze(self.data)
+        self.assertTrue(any(
+            item.code == 'invalid_position' and item.path == 'bones[1].position'
+            and item.severity == 'error' for item in result.diagnostics
+        ))
+
+    def test_analysis_supports_multiple_side_naming_conventions(self):
+        self.data = {
+            'version': 1,
+            'bones': [
+                {'name': 'root', 'parent': None, 'length': 1},
+                {'name': 'L_UpperArm', 'parent': 'root', 'length': 2},
+                {'name': 'UpperArm_R', 'parent': 'root', 'length': 2},
+                {'name': 'LeftLeg', 'parent': 'root', 'length': 1},
+                {'name': 'right_leg', 'parent': 'root', 'length': 1},
+            ],
+        }
+        result = analyze(self.data)
+        self.assertEqual(result.summary['symmetry_pairs'], 2)
+        self.assertEqual(sum(item.code == 'symmetry_pair' for item in result.diagnostics), 2)
+
+    def test_analysis_reports_missing_symmetry_counterpart(self):
+        self.data['bones'].append({'name': 'l_wing', 'parent': 'root', 'length': 0.2})
+        result = analyze(self.data)
+        self.assertTrue(any(item.code == 'missing_symmetry_pair' for item in result.diagnostics))
+
+    def test_analysis_checks_length_position_and_joint_symmetry(self):
+        self.data = {
+            'version': 1,
+            'bones': [
+                {'name': 'root', 'parent': None, 'length': 1, 'position': [0, 0, 0]},
+                {'name': 'arm_L', 'parent': 'root', 'length': 2,
+                 'rotation_limits': [-90, 90], 'position': [-1, 0, 0]},
+                {'name': 'arm_R', 'parent': 'root', 'length': 1.7,
+                 'rotation_limits': [-100, 80], 'position': [1.1, 0, 0]},
+            ],
+        }
+        result = analyze(self.data)
+        codes = {item.code for item in result.diagnostics}
+        self.assertIn('asymmetric_length', codes)
+        self.assertIn('asymmetric_position', codes)
+        self.assertIn('asymmetric_rotation_limits', codes)
+
+    def test_analysis_uses_configured_axis_and_tolerances(self):
+        self.data = {
+            'version': 1,
+            'bones': [
+                {'name': 'root', 'parent': None, 'length': 1},
+                {'name': 'left_arm', 'parent': 'root', 'length': 1, 'position': [0, -1, 0]},
+                {'name': 'right_arm', 'parent': 'root', 'length': 1, 'position': [0, 1, 0]},
+            ],
+        }
+        result = analyze(self.data, symmetry_axis='y', position_tolerance=0)
+        self.assertFalse(any(item.code == 'asymmetric_position' for item in result.diagnostics))
+        strict_result = analyze(self.data, symmetry_axis='x', position_tolerance=0)
+        self.assertTrue(any(item.code == 'asymmetric_position' for item in strict_result.diagnostics))
+
+    def test_analysis_warns_about_wide_joint_limits_without_mesh_claims(self):
+        self.data['bones'][1]['rotation_limits'] = [-200, 200]
+        result = analyze(self.data)
+        warning = next(item for item in result.diagnostics if item.code == 'wide_rotation_limits')
+        self.assertIn('does not assess mesh deformation', warning.recommendation)
+        self.assertEqual(result.summary['rotation_limits'], 2)
+
+    def test_analysis_does_not_mutate_input(self):
+        original = json.loads(json.dumps(self.data))
+        analyze(self.data)
+        self.assertEqual(self.data, original)
+
+    def test_analysis_rejects_invalid_thresholds(self):
+        with self.assertRaises(ValueError):
+            analyze(self.data, min_parent_child_ratio=0)
+        with self.assertRaises(ValueError):
+            analyze(self.data, min_parent_child_ratio=2, max_parent_child_ratio=1)
+        with self.assertRaises(ValueError):
+            analyze(self.data, max_depth=0)
+        with self.assertRaises(ValueError):
+            analyze(self.data, symmetry_axis='q')
+
+    def test_cli_analyze_json_reports_categories_and_preserves_input(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'rig.json'
+            self.data['bones'][0]['parent'] = 'missing'
+            original = json.dumps(self.data).encode()
+            path.write_bytes(original)
+            run = subprocess.run(
+                [sys.executable, str(HERE / 'rig_tools.py'), str(path), '--analyze', '--json'],
+                capture_output=True, text=True,
+            )
+            report = json.loads(run.stdout)
+            self.assertEqual(run.returncode, 1, run.stderr)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(set(report), {'summary', 'errors', 'warnings', 'info'})
+            self.assertTrue(any(item['path'] == 'bones[0].parent' for item in report['errors']))
+            self.assertTrue(all('recommendation' in item and 'reason' in item
+                                for group in ('errors', 'warnings', 'info')
+                                for item in report[group]))
+
+    def test_cli_analyze_text_has_severity_sections(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'rig.json'
+            path.write_text(json.dumps(self.data), encoding='utf-8')
+            run = subprocess.run(
+                [sys.executable, str(HERE / 'rig_tools.py'), str(path), '--analyze'],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn('ANALYSIS:', run.stdout)
+            self.assertIn('ERRORS (0)', run.stdout)
+            self.assertIn('WARNINGS (0)', run.stdout)
+            self.assertIn('INFO (2)', run.stdout)
+
+    def test_cli_analyze_malformed_input_uses_analysis_report(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'rig.json'
+            path.write_text('{', encoding='utf-8')
+            run = subprocess.run(
+                [sys.executable, str(HERE / 'rig_tools.py'), str(path), '--analyze', '--json'],
+                capture_output=True, text=True,
+            )
+            report = json.loads(run.stdout)
+            self.assertEqual(run.returncode, 2)
+            self.assertEqual(len(report['errors']), 1)
+            self.assertEqual(report['errors'][0]['code'], 'input_error')
+            self.assertEqual(report['warnings'], [])
+
+    def test_cli_analyze_validates_options_and_is_exclusive_with_fix(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'rig.json'
+            path.write_text(json.dumps(self.data), encoding='utf-8')
+            bad_ratio = subprocess.run(
+                [sys.executable, str(HERE / 'rig_tools.py'), str(path), '--analyze',
+                 '--min-parent-child-ratio', '4', '--max-parent-child-ratio', '2'],
+                capture_output=True, text=True,
+            )
+            both_modes = subprocess.run(
+                [sys.executable, str(HERE / 'rig_tools.py'), str(path), '--analyze', '--fix'],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(bad_ratio.returncode, 2)
+            self.assertEqual(both_modes.returncode, 2)
 
 
 if __name__ == '__main__':
