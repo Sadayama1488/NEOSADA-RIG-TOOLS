@@ -56,6 +56,13 @@ class AnalysisResult:
     comparison: dict[str, Any] | None = None
 
 
+@dataclass
+class RetargetResult:
+    data: dict[str, Any] | None
+    diagnostics: list[Diagnostic]
+    summary: dict[str, Any]
+
+
 @dataclass(frozen=True)
 class FileSnapshot:
     device: int
@@ -1331,6 +1338,372 @@ def compare_rigs(
     })
 
 
+def retarget_animation(
+        source: Any, target: Any, bone_mapping: dict[str, str] | None = None,
+        *, axis_tolerance_degrees: float = 1.0) -> RetargetResult:
+    """Build a retargeted v1 target document without modifying either input.
+
+    Rotations are scalar local channels. Optional ``rest_rotation`` and
+    ``rotation_axis`` bone metadata enable rest-offset and axis-sign handling.
+    Local key positions are scaled by mapped bone-length ratios when a clip
+    explicitly declares ``position_space: "local"`` and both local rest
+    positions are supplied.
+    """
+    diagnostics: list[Diagnostic] = []
+    summary: dict[str, Any] = {
+        'source_bones': 0, 'target_bones': 0, 'mapped_bones': 0,
+        'clips': 0, 'tracks': 0, 'keys': 0, 'scaled_position_keys': 0,
+        'automatic_name_mapping': bone_mapping is None,
+        'bone_mapping': {},
+        'unmapped_source_bones': [],
+        'unmapped_target_bones': [],
+    }
+
+    def report(severity: str, code: str, path: str, reason: str, recommendation: str) -> None:
+        diagnostics.append(Diagnostic(severity, code, path, reason, recommendation))
+
+    if (not finite_number(axis_tolerance_degrees)
+            or axis_tolerance_degrees < 0 or axis_tolerance_degrees >= 90):
+        raise ValueError('axis tolerance must be finite and in the range [0, 90) degrees')
+
+    for side, rig in (('source', source), ('target', target)):
+        for issue in validate(rig):
+            report(
+                'error', f'invalid_{side}_rig', f'{side}.{issue.path}',
+                issue.message, f'Correct the {side} rig validation error before retargeting.',
+            )
+    if any(item.severity == 'error' for item in diagnostics):
+        return RetargetResult(None, diagnostics, summary)
+
+    source_bones = {bone['name']: bone for bone in source['bones']}
+    target_bones = {bone['name']: bone for bone in target['bones']}
+    summary['source_bones'] = len(source_bones)
+    summary['target_bones'] = len(target_bones)
+    if bone_mapping is None:
+        mapping = {
+            name: name for name in sorted(source_bones.keys() & target_bones.keys())
+        }
+    elif not isinstance(bone_mapping, dict):
+        mapping = {}
+        report(
+            'error', 'invalid_bone_mapping', 'bone_mapping',
+            'Bone map must be an object from source bone names to target bone names.',
+            'Provide a one-to-one JSON object such as {"source_arm": "target_arm"}.',
+        )
+    else:
+        mapping = {}
+        used_targets: set[str] = set()
+        for source_name, target_name in bone_mapping.items():
+            path = f'bone_mapping.{source_name}'
+            if not name_ok(source_name) or source_name not in source_bones:
+                report(
+                    'error', 'unknown_source_mapping_bone', path,
+                    f'Source mapping key {source_name!r} is not a source bone.',
+                    'Map only existing source bone names.',
+                )
+                continue
+            if not name_ok(target_name) or target_name not in target_bones:
+                report(
+                    'error', 'unknown_target_mapping_bone', path,
+                    f'Target mapping value {target_name!r} is not a target bone.',
+                    'Map to an existing target bone name.',
+                )
+                continue
+            if target_name in used_targets:
+                report(
+                    'error', 'non_unique_bone_mapping', path,
+                    f'Multiple source bones map to target bone {target_name!r}.',
+                    'Use a one-to-one map to keep track destinations unambiguous.',
+                )
+                continue
+            mapping[source_name] = target_name
+            used_targets.add(target_name)
+    summary['mapped_bones'] = len(mapping)
+    summary['bone_mapping'] = dict(sorted(mapping.items()))
+    summary['unmapped_source_bones'] = sorted(source_bones.keys() - mapping.keys())
+    mapped_target_names = set(mapping.values())
+    summary['unmapped_target_bones'] = sorted(target_bones.keys() - mapped_target_names)
+
+    for name in summary['unmapped_source_bones']:
+        report(
+            'warning', 'unmapped_source_bone', f'source.bones.{name}',
+            f'Source bone {name!r} has no target mapping.',
+            'Map this bone if any source animation track uses it.',
+        )
+    for name in summary['unmapped_target_bones']:
+        report(
+            'info', 'unused_target_bone', f'target.bones.{name}',
+            f'Target bone {name!r} has no source bone mapping.',
+            'Map it if source animation should drive this target bone.',
+        )
+
+    clips = source.get('clips', [])
+    retargeted_clips: list[dict[str, Any]] = []
+    seen_unmapped_tracks: set[str] = set()
+    seen_topology_errors: set[str] = set()
+    seen_rest_warnings: set[str] = set()
+    seen_axis_warnings: set[str] = set()
+    seen_frame_warnings: set[str] = set()
+    seen_limit_notices: set[str] = set()
+
+    def normalized_axis(vector: tuple[float, float, float] | None) -> tuple[float, float, float] | None:
+        if vector is None:
+            return None
+        scale = max(abs(value) for value in vector)
+        if scale == 0:
+            return None
+        scaled = tuple(value / scale for value in vector)
+        magnitude = math.sqrt(sum(value * value for value in scaled))
+        return tuple(value / magnitude for value in scaled)
+
+    for clip_index, source_clip in enumerate(clips):
+        output_clip = copy.deepcopy(source_clip)
+        output_tracks: list[dict[str, Any]] = []
+        position_space = source_clip.get('position_space')
+        for track_index, source_track in enumerate(source_clip['tracks']):
+            source_name = source_track['bone']
+            track_path = f'clips[{clip_index}].tracks[{track_index}]'
+            target_name = mapping.get(source_name)
+            if target_name is None:
+                if source_name not in seen_unmapped_tracks:
+                    report(
+                        'error', 'unmapped_animated_bone', f'{track_path}.bone',
+                        f'Animated source bone {source_name!r} has no target mapping.',
+                        'Add a valid mapping for every animated bone; no partial animation will be exported.',
+                    )
+                    seen_unmapped_tracks.add(source_name)
+                continue
+
+            source_bone = source_bones[source_name]
+            target_bone = target_bones[target_name]
+            source_parent = source_bone.get('parent')
+            target_parent = target_bone.get('parent')
+            mapped_parent = mapping.get(source_parent) if source_parent is not None else None
+            if ((source_parent is None and target_parent is not None)
+                    or (source_parent is not None and mapped_parent != target_parent)):
+                if source_name not in seen_topology_errors:
+                    report(
+                        'error', 'incompatible_hierarchy', f'{track_path}.bone',
+                        f'Source bone {source_name!r} does not have a mapped parent matching '
+                        f'target bone {target_name!r}.',
+                        'Map the full animated ancestor chain to matching parent relationships; '
+                        'this scalar-channel retargeter cannot recompose changed hierarchies.',
+                    )
+                    seen_topology_errors.add(source_name)
+                continue
+
+            source_rest_present = 'rest_rotation' in source_bone
+            target_rest_present = 'rest_rotation' in target_bone
+            source_rest = source_bone.get('rest_rotation', 0.0)
+            target_rest = target_bone.get('rest_rotation', 0.0)
+            if source_rest_present != target_rest_present:
+                report(
+                    'error', 'incomplete_rest_rotation', f'target.bones.{target_name}.rest_rotation',
+                    'Only one mapped bone provides rest_rotation, so a rest-relative offset cannot be computed.',
+                    'Provide finite rest_rotation values on both mapped bones or omit both to preserve the scalar channel.',
+                )
+            elif (source_rest_present and
+                  (not finite_number(source_rest) or not finite_number(target_rest))):
+                report(
+                    'error', 'invalid_rest_rotation', f'target.bones.{target_name}.rest_rotation',
+                    'Mapped rest_rotation values must be finite scalar degrees.',
+                    'Provide finite rest_rotation values on both bones or omit the field on both.',
+                )
+            elif not source_rest_present and source_name not in seen_rest_warnings:
+                report(
+                    'warning', 'rest_rotation_unavailable', f'source.bones.{source_name}.rest_rotation',
+                    'No rest_rotation metadata is available; scalar rotations will be copied without rest-pose correction.',
+                    'Add rest_rotation to both bones when their rest orientations differ.',
+                )
+                seen_rest_warnings.add(source_name)
+
+            source_axis_present = 'rotation_axis' in source_bone
+            target_axis_present = 'rotation_axis' in target_bone
+            axis_sign = 1.0
+            if source_axis_present != target_axis_present:
+                report(
+                    'error', 'incomplete_rotation_axis', f'target.bones.{target_name}.rotation_axis',
+                    'Only one mapped bone declares a rotation axis.',
+                    'Declare compatible finite rotation_axis vectors on both bones, or omit both.',
+                )
+            elif source_axis_present:
+                source_axis = normalized_axis(_vector3(source_bone['rotation_axis']))
+                target_axis = normalized_axis(_vector3(target_bone['rotation_axis']))
+                if source_axis is None or target_axis is None:
+                    report(
+                        'error', 'invalid_rotation_axis', f'target.bones.{target_name}.rotation_axis',
+                        'rotation_axis must be a non-zero three-component finite vector.',
+                        'Provide a finite, non-zero [x, y, z] axis on both mapped bones.',
+                    )
+                else:
+                    dot = sum(source_axis[index] * target_axis[index] for index in range(3))
+                    dot = min(1.0, max(-1.0, dot))
+                    axis_angle = math.degrees(math.acos(abs(dot)))
+                    if axis_angle > axis_tolerance_degrees:
+                        report(
+                            'error', 'incompatible_rotation_axis', f'target.bones.{target_name}.rotation_axis',
+                            f'Mapped scalar rotation axes differ by {axis_angle:.6g} degrees after sign normalization.',
+                            'Use a full orientation-aware retargeter or map bones with parallel local rotation axes.',
+                        )
+                    elif dot < 0:
+                        axis_sign = -1.0
+            elif source_name not in seen_axis_warnings:
+                report(
+                    'warning', 'rotation_axis_unavailable', f'source.bones.{source_name}.rotation_axis',
+                    'Rotation axes are unspecified; retargeting assumes both scalar channels use the same local axis.',
+                    'Add matching rotation_axis vectors when source and target axis conventions differ.',
+                )
+                seen_axis_warnings.add(source_name)
+
+            local_positions = [
+                (key_index, key) for key_index, key in enumerate(source_track['keys'])
+                if 'position' in key
+            ]
+            scale = 1.0
+            source_rest_position: tuple[float, float, float] | None = None
+            target_rest_position: tuple[float, float, float] | None = None
+            if local_positions:
+                if position_space != 'local':
+                    report(
+                        'error', 'unknown_position_space', f'clips[{clip_index}].position_space',
+                        'Position keys can only be adapted when the clip declares position_space as "local".',
+                        'Declare local coordinates explicitly; global or unspecified coordinates are not rescaled.',
+                    )
+                else:
+                    source_rest_position = _vector3(source_bone.get('rest_position'))
+                    target_rest_position = _vector3(target_bone.get('rest_position'))
+                    if source_rest_position is None or target_rest_position is None:
+                        report(
+                            'error', 'missing_rest_position', f'target.bones.{target_name}.rest_position',
+                            'Local position retargeting requires finite rest_position vectors on both bones.',
+                            'Provide local rest_position data for both mapped bones.',
+                        )
+                    source_length, target_length = source_bone.get('length'), target_bone.get('length')
+                    if not finite_number(source_length) or source_length <= 0:
+                        report(
+                            'error', 'invalid_source_bone_length', f'source.bones.{source_name}.length',
+                            'A positive source bone length is required to scale local position deltas.',
+                            'Provide a positive source bone length or remove animated position keys.',
+                        )
+                    else:
+                        scale = target_length / source_length
+                        if not finite_number(scale):
+                            report(
+                                'error', 'invalid_bone_length_ratio',
+                                f'target.bones.{target_name}.length',
+                                'Target/source bone length ratio is not finite.',
+                                'Use finite lengths with a representable target/source ratio.',
+                            )
+                    source_frame = source_bone.get('coordinate_frame')
+                    target_frame = target_bone.get('coordinate_frame')
+                    if source_frame is not None and target_frame is not None:
+                        if not name_ok(source_frame) or not name_ok(target_frame) or source_frame != target_frame:
+                            report(
+                                'error', 'incompatible_coordinate_frame', f'target.bones.{target_name}.coordinate_frame',
+                                'Local position coordinate_frame identifiers are invalid or differ.',
+                                'Use matching local coordinate frames or pre-convert coordinates before retargeting.',
+                            )
+                    elif source_name not in seen_frame_warnings:
+                        report(
+                            'warning', 'coordinate_frame_unverified', f'source.bones.{source_name}.coordinate_frame',
+                            'Local coordinate-frame identity is not declared; vector components are assumed aligned.',
+                            'Declare matching coordinate_frame identifiers or verify axis alignment externally.',
+                        )
+                        seen_frame_warnings.add(source_name)
+
+            output_track = copy.deepcopy(source_track)
+            output_track['bone'] = target_name
+            output_keys: list[dict[str, Any]] = []
+            limits = target_bone.get('rotation_limits')
+            if not isinstance(limits, list) and target_name not in seen_limit_notices:
+                report(
+                    'info', 'target_joint_limits_unavailable',
+                    f'target.bones.{target_name}.rotation_limits',
+                    f'Target bone {target_name!r} has no rotation limits; transferred angles cannot be range-checked.',
+                    'Add target rotation_limits if joint-range validation is required.',
+                )
+                seen_limit_notices.add(target_name)
+            for key_index, source_key in enumerate(source_track['keys']):
+                output_key = copy.deepcopy(source_key)
+                source_rotation = source_key['rotation']
+                if source_rest_present and target_rest_present and finite_number(source_rest) and finite_number(target_rest):
+                    output_rotation = target_rest + axis_sign * (source_rotation - source_rest)
+                else:
+                    output_rotation = axis_sign * source_rotation
+                if not finite_number(output_rotation):
+                    report(
+                        'error', 'retargeted_rotation_not_finite',
+                        f'{track_path}.keys[{key_index}].rotation',
+                        'Applying rest offsets produced a non-finite target rotation.',
+                        'Review source/target rest rotations and key values.',
+                    )
+                else:
+                    output_key['rotation'] = output_rotation
+                    if (isinstance(limits, list) and len(limits) == 2
+                            and (output_rotation < limits[0] or output_rotation > limits[1])):
+                        report(
+                            'error', 'target_rotation_limit_exceeded',
+                            f'{track_path}.keys[{key_index}].rotation',
+                            f'Retargeted angle {output_rotation:g} degrees exceeds target bone '
+                            f'{target_name!r} limits [{limits[0]:g}, {limits[1]:g}].',
+                            'Adjust the source motion or target rig deliberately; automatic clamping is not applied.',
+                        )
+
+                if 'position' in source_key:
+                    source_position = _vector3(source_key['position'])
+                    if source_position is None:
+                        report(
+                            'error', 'invalid_animation_position',
+                            f'{track_path}.keys[{key_index}].position',
+                            'Animated position must be a three-component finite vector.',
+                            'Provide finite [x, y, z] coordinates or remove the unsupported position field.',
+                        )
+                    elif (position_space == 'local' and source_rest_position is not None
+                            and target_rest_position is not None and finite_number(scale)):
+                        retargeted_position = [
+                            target_rest_position[index]
+                            + (source_position[index] - source_rest_position[index]) * scale
+                            for index in range(3)
+                        ]
+                        if not all(finite_number(value) for value in retargeted_position):
+                            report(
+                                'error', 'retargeted_position_not_finite',
+                                f'{track_path}.keys[{key_index}].position',
+                                'Scaling the local position delta produced non-finite coordinates.',
+                                'Review bone lengths and rest/key positions.',
+                            )
+                        else:
+                            output_key['position'] = retargeted_position
+                            summary['scaled_position_keys'] += 1
+                output_keys.append(output_key)
+            output_track['keys'] = output_keys
+            output_tracks.append(output_track)
+            summary['tracks'] += 1
+            summary['keys'] += len(output_keys)
+        output_clip['tracks'] = output_tracks
+        retargeted_clips.append(output_clip)
+        summary['clips'] += 1
+
+    if not clips:
+        report(
+            'error', 'no_source_animation', 'clips',
+            'Source rig contains no animation clips to retarget.',
+            'Provide at least one source animation clip; no empty export was created.',
+        )
+    if any(item.severity == 'error' for item in diagnostics):
+        return RetargetResult(None, diagnostics, summary)
+
+    output = copy.deepcopy(target)
+    output['clips'] = retargeted_clips
+    report(
+        'info', 'retarget_summary', 'clips',
+        f'Retargeted {summary["tracks"]} tracks and {summary["keys"]} keys across '
+        f'{summary["clips"]} clips; scaled {summary["scaled_position_keys"]} local position keys.',
+        'Review warnings for assumptions about absent rest poses, local axes, or coordinate frames.',
+    )
+    return RetargetResult(output, diagnostics, summary)
+
+
 def _safe_to_rename_bones(data: dict) -> bool:
     bones = data.get('bones')
     if not isinstance(bones, list):
@@ -1684,6 +2057,72 @@ def _analysis_payload(result: AnalysisResult) -> dict:
     return payload
 
 
+def write_retargeted(path: str | Path, result: RetargetResult) -> Path:
+    """Create a new JSON export without replacing an existing destination."""
+    if result.data is None or any(item.severity == 'error' for item in result.diagnostics):
+        raise ValueError('retarget result is not exportable')
+    destination = Path(path)
+    temporary_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+                mode='wb', prefix=f'.{destination.name}.', suffix='.tmp',
+                dir=destination.parent, delete=False) as stream:
+            temporary_path = stream.name
+            stream.write(_json_bytes(result.data))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.link(temporary_path, destination)
+    finally:
+        if temporary_path is not None:
+            try:
+                os.unlink(temporary_path)
+            except FileNotFoundError:
+                pass
+    return destination
+
+
+def _retarget_payload(result: RetargetResult, *, exported_to: str | None = None) -> dict:
+    payload: dict[str, Any] = {
+        'success': (
+            result.data is not None
+            and not any(item.severity == 'error' for item in result.diagnostics)
+        ),
+        'summary': result.summary,
+        'errors': [vars(item) for item in result.diagnostics if item.severity == 'error'],
+        'warnings': [vars(item) for item in result.diagnostics if item.severity == 'warning'],
+        'info': [vars(item) for item in result.diagnostics if item.severity == 'info'],
+    }
+    if exported_to is not None:
+        payload['exported_to'] = exported_to
+    return payload
+
+
+def _print_retarget(
+        result: RetargetResult, *, as_json: bool = False,
+        exported_to: str | None = None) -> None:
+    payload = _retarget_payload(result, exported_to=exported_to)
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=True))
+        return
+    if payload['success']:
+        state = f'EXPORTED: {exported_to}' if exported_to else 'PREVIEW: exportable'
+    else:
+        state = 'BLOCKED: no animation was exported'
+    print(
+        f"{state} — {result.summary['clips']} clips, "
+        f"{result.summary['tracks']} tracks, {result.summary['keys']} keys; "
+        f"{result.summary['scaled_position_keys']} local position keys scaled"
+    )
+    for severity in ('error', 'warning', 'info'):
+        key = 'info' if severity == 'info' else f'{severity}s'
+        items = payload[key]
+        heading = {'error': 'ERRORS', 'warning': 'WARNINGS', 'info': 'INFO'}[severity]
+        print(f'{heading} ({len(items)})')
+        for item in items:
+            print(f"{item['path']} [{item['code']}]: {item['reason']}")
+            print(f"  Recommendation: {item['recommendation']}")
+
+
 def _print_analysis(result: AnalysisResult, *, as_json: bool = False) -> None:
     payload = _analysis_payload(result)
     if as_json:
@@ -1725,7 +2164,10 @@ def main(argv: list[str] | None = None) -> int:
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--fix', action='store_true', help='safely fix supported issues in place')
     modes.add_argument('--analyze', action='store_true', help='diagnose hierarchy, proportions, symmetry, and joints')
+    modes.add_argument('--retarget', type=Path, metavar='TARGET',
+                       help='retarget source animation onto a target rig')
     parser.add_argument('--dry-run', action='store_true', help='preview fixes without writing files (requires --fix)')
+    parser.add_argument('--output', type=Path, help='create a new v1 JSON retarget export (requires --retarget)')
     parser.add_argument('--profile', type=Path, help='JSON analysis profile with named diagnostic thresholds')
     parser.add_argument('--compare', type=Path, help='compare source rig against a target rig during analysis')
     parser.add_argument('--bone-map', type=Path, help='JSON object mapping source bone names to target names')
@@ -1747,10 +2189,18 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.dry_run and not args.fix:
         parser.error('--dry-run requires --fix')
-    if (args.profile or args.compare or args.bone_map) and not args.analyze:
-        parser.error('--profile, --compare, and --bone-map require --analyze')
-    if args.bone_map and not args.compare:
-        parser.error('--bone-map requires --compare')
+    if (args.profile or args.compare) and not args.analyze:
+        parser.error('--profile and --compare require --analyze')
+    if args.bone_map and not (args.compare or args.retarget):
+        parser.error('--bone-map requires --compare or --retarget')
+    if args.output and not args.retarget:
+        parser.error('--output requires --retarget')
+    if args.retarget and args.profile:
+        parser.error('--profile cannot be combined with --retarget')
+    if args.output and args.retarget:
+        output_path = args.output.resolve()
+        if output_path in (args.file.resolve(), args.retarget.resolve()):
+            parser.error('--output must be different from source and target paths')
     analysis_options = dict(_ANALYSIS_DEFAULTS)
     if args.profile:
         try:
@@ -1771,6 +2221,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.compare:
             comparison_target = json.loads(args.compare.read_text(encoding='utf-8'))
+        if args.retarget:
+            comparison_target = json.loads(args.retarget.read_text(encoding='utf-8'))
         if args.bone_map:
             bone_mapping = json.loads(args.bone_map.read_text(encoding='utf-8'))
     except (OSError, UnicodeError, ValueError, RecursionError) as exc:
@@ -1779,6 +2231,21 @@ def main(argv: list[str] | None = None) -> int:
         original, original_snapshot = _read_stable_file(args.file)
         data = json.loads(original.decode('utf-8'))
     except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+        if args.retarget:
+            failed = RetargetResult(
+                None,
+                [Diagnostic(
+                    'error', 'input_error', '$', f'cannot read source JSON: {exc}',
+                    'Check the source path, permissions, encoding, and JSON syntax.',
+                )],
+                {'source_bones': 0, 'target_bones': 0, 'mapped_bones': 0,
+                 'clips': 0, 'tracks': 0, 'keys': 0, 'scaled_position_keys': 0,
+                 'automatic_name_mapping': args.bone_map is None,
+                 'bone_mapping': {}, 'unmapped_source_bones': [],
+                 'unmapped_target_bones': []},
+            )
+            _print_retarget(failed, as_json=args.json)
+            return 2
         if args.analyze:
             result = AnalysisResult(
                 [Diagnostic(
@@ -1811,6 +2278,25 @@ def main(argv: list[str] | None = None) -> int:
                     **(comparison.comparison or {}),
                 }
             _print_analysis(result, as_json=args.json)
+            return 1 if any(item.severity == 'error' for item in result.diagnostics) else 0
+        if args.retarget:
+            result = retarget_animation(data, comparison_target, bone_mapping)
+            exported_to: str | None = None
+            export_error = False
+            if result.data is not None and args.output:
+                try:
+                    exported = write_retargeted(args.output, result)
+                    exported_to = str(exported)
+                except (OSError, ValueError, RecursionError) as exc:
+                    result.diagnostics.append(Diagnostic(
+                        'error', 'export_failed', str(args.output),
+                        f'Could not create retarget export: {exc}',
+                        'Choose a new writable output path; existing files are never replaced.',
+                    ))
+                    export_error = True
+            _print_retarget(result, as_json=args.json, exported_to=exported_to)
+            if export_error:
+                return 2
             return 1 if any(item.severity == 'error' for item in result.diagnostics) else 0
         if args.fix:
             result = fix_data(data)

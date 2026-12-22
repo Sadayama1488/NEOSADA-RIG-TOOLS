@@ -9,7 +9,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from rig_tools import Issue, analyze, compare_rigs, fix_data, load_profile, validate
+from rig_tools import (
+    Issue, analyze, compare_rigs, fix_data, load_profile, retarget_animation,
+    validate,
+)
 
 HERE = Path(__file__).resolve().parent
 
@@ -61,6 +64,47 @@ class RigTests(unittest.TestCase):
                 {'name': 'hand', 'parent': 'base', 'length': 0.5,
                  'rotation_limits': [-45, 45]},
             ],
+        }
+        return source, target
+
+    def retarget_fixture(self):
+        source = {
+            'version': 1,
+            'bones': [
+                {'name': 'root', 'parent': None, 'length': 1},
+                {
+                    'name': 'arm', 'parent': 'root', 'length': 2,
+                    'rest_rotation': 10, 'rotation_axis': [0, 0, 1],
+                    'rest_position': [0, 1, 0], 'coordinate_frame': 'arm-local',
+                },
+            ],
+            'clips': [{
+                'name': 'reach', 'duration': 1, 'position_space': 'local',
+                'tracks': [{
+                    'bone': 'arm',
+                    'keys': [
+                        {'time': 0, 'rotation': 0, 'position': [0, 1, 0]},
+                        {'time': 1, 'rotation': 20, 'position': [0, 2, 0]},
+                    ],
+                }],
+            }],
+        }
+        target = {
+            'version': 1,
+            'bones': [
+                {'name': 'root', 'parent': None, 'length': 1},
+                {
+                    'name': 'arm', 'parent': 'root', 'length': 4,
+                    'rest_rotation': -5, 'rotation_axis': [0, 0, -1],
+                    'rest_position': [1, 1, 0], 'coordinate_frame': 'arm-local',
+                    'rotation_limits': [-30, 30],
+                },
+            ],
+            'clips': [{
+                'name': 'old_target_clip', 'duration': 0.1, 'tracks': [{
+                    'bone': 'root', 'keys': [{'time': 0, 'rotation': 0}],
+                }],
+            }],
         }
         return source, target
 
@@ -1103,6 +1147,212 @@ class RigTests(unittest.TestCase):
             self.assertTrue(any(item['code'] == 'target_joint_limit_exceeded'
                                 for item in report['warnings']))
             self.assertEqual((source_path.read_bytes(), target_path.read_bytes()), originals)
+
+    def test_retarget_adapts_rest_offsets_axes_and_local_positions(self):
+        source, target = self.retarget_fixture()
+        source_before = json.loads(json.dumps(source))
+        target_before = json.loads(json.dumps(target))
+        target['bones'][0]['name'] = 'base'
+        target['bones'][1]['name'] = 'hand'
+        target['bones'][1]['parent'] = 'base'
+        target['clips'][0]['tracks'][0]['bone'] = 'base'
+        target_before = json.loads(json.dumps(target))
+
+        result = retarget_animation(source, target, {'root': 'base', 'arm': 'hand'})
+
+        self.assertIsNotNone(result.data)
+        self.assertEqual(result.summary['scaled_position_keys'], 2)
+        self.assertEqual(result.summary['bone_mapping'], {'arm': 'hand', 'root': 'base'})
+        track = result.data['clips'][0]['tracks'][0]
+        self.assertEqual(track['bone'], 'hand')
+        self.assertEqual([key['rotation'] for key in track['keys']], [5, -15])
+        self.assertEqual(
+            [key['position'] for key in track['keys']],
+            [[1, 1, 0], [1, 3, 0]],
+        )
+        self.assertEqual([bone['name'] for bone in result.data['bones']], ['base', 'hand'])
+        self.assertEqual([clip['name'] for clip in result.data['clips']], ['reach'])
+        self.assertEqual(source, source_before)
+        self.assertEqual(target, target_before)
+
+    def test_retarget_uses_exact_names_when_no_mapping_is_provided(self):
+        source, target = self.retarget_fixture()
+        result = retarget_animation(source, target)
+        self.assertIsNotNone(result.data)
+        self.assertEqual(result.summary['mapped_bones'], 2)
+        self.assertEqual(result.data['clips'][0]['tracks'][0]['bone'], 'arm')
+
+    def test_retarget_blocks_unmapped_animated_bones_without_partial_output(self):
+        source, target = self.retarget_fixture()
+        result = retarget_animation(source, target, {'root': 'root'})
+        self.assertIsNone(result.data)
+        self.assertTrue(any(item.code == 'unmapped_animated_bone'
+                            for item in result.diagnostics))
+
+    def test_retarget_blocks_changed_hierarchy(self):
+        source, target = self.retarget_fixture()
+        target['bones'][1]['parent'] = None
+        result = retarget_animation(source, target)
+        self.assertIsNone(result.data)
+        self.assertTrue(any(item.code == 'incompatible_hierarchy'
+                            for item in result.diagnostics))
+
+    def test_retarget_blocks_nonparallel_rotation_axes_and_incomplete_rest_pose(self):
+        source, target = self.retarget_fixture()
+        target['bones'][1]['rotation_axis'] = [0, 1, 0]
+        result = retarget_animation(source, target)
+        self.assertIsNone(result.data)
+        self.assertTrue(any(item.code == 'incompatible_rotation_axis'
+                            for item in result.diagnostics))
+
+        source, target = self.retarget_fixture()
+        target['bones'][1]['rotation_axis'] = [0, 0, 0]
+        zero_axis = retarget_animation(source, target)
+        self.assertIsNone(zero_axis.data)
+        self.assertTrue(any(item.code == 'invalid_rotation_axis'
+                            for item in zero_axis.diagnostics))
+
+        source, target = self.retarget_fixture()
+        del target['bones'][1]['rest_rotation']
+        incomplete = retarget_animation(source, target)
+        self.assertIsNone(incomplete.data)
+        self.assertTrue(any(item.code == 'incomplete_rest_rotation'
+                            for item in incomplete.diagnostics))
+
+    def test_retarget_preserves_v1_scalar_channels_when_pose_metadata_is_absent(self):
+        source = {
+            'version': 1,
+            'bones': [{'name': 'root', 'parent': None, 'length': 1}],
+            'clips': [{
+                'name': 'turn', 'duration': 1, 'tracks': [{
+                    'bone': 'root', 'keys': [
+                        {'time': 0, 'rotation': 5},
+                        {'time': 1, 'rotation': 25},
+                    ],
+                }],
+            }],
+        }
+        target = {
+            'version': 1,
+            'bones': [{
+                'name': 'root', 'parent': None, 'length': 3,
+                'rotation_limits': [-30, 30],
+            }],
+        }
+        result = retarget_animation(source, target)
+        self.assertIsNotNone(result.data)
+        self.assertEqual(
+            [key['rotation'] for key in result.data['clips'][0]['tracks'][0]['keys']],
+            [5, 25],
+        )
+        self.assertTrue(any(item.code == 'rest_rotation_unavailable'
+                            for item in result.diagnostics))
+        self.assertTrue(any(item.code == 'rotation_axis_unavailable'
+                            for item in result.diagnostics))
+
+    def test_retarget_requires_local_space_and_both_rest_positions(self):
+        source, target = self.retarget_fixture()
+        del source['clips'][0]['position_space']
+        unspecified_space = retarget_animation(source, target)
+        self.assertIsNone(unspecified_space.data)
+        self.assertTrue(any(item.code == 'unknown_position_space'
+                            for item in unspecified_space.diagnostics))
+
+        source, target = self.retarget_fixture()
+        del target['bones'][1]['rest_position']
+        missing_rest = retarget_animation(source, target)
+        self.assertIsNone(missing_rest.data)
+        self.assertTrue(any(item.code == 'missing_rest_position'
+                            for item in missing_rest.diagnostics))
+
+    def test_retarget_blocks_target_limit_violations_instead_of_clamping(self):
+        source, target = self.retarget_fixture()
+        target['bones'][1]['rotation_limits'] = [-2, 2]
+        result = retarget_animation(source, target)
+        self.assertIsNone(result.data)
+        self.assertTrue(any(item.code == 'target_rotation_limit_exceeded'
+                            for item in result.diagnostics))
+
+    def test_retarget_validates_axis_tolerance_and_mapping_conflicts(self):
+        source, target = self.retarget_fixture()
+        with self.assertRaises(ValueError):
+            retarget_animation(source, target, axis_tolerance_degrees=90)
+        result = retarget_animation(source, target, {'root': 'arm', 'arm': 'arm'})
+        self.assertIsNone(result.data)
+        self.assertTrue(any(item.code == 'non_unique_bone_mapping'
+                            for item in result.diagnostics))
+
+    def test_retarget_does_not_create_an_empty_successful_export(self):
+        source, target = self.retarget_fixture()
+        source['clips'] = []
+        result = retarget_animation(source, target)
+        self.assertIsNone(result.data)
+        self.assertTrue(any(item.code == 'no_source_animation'
+                            and item.severity == 'error'
+                            for item in result.diagnostics))
+
+    def test_cli_retarget_preview_and_export_leave_inputs_unchanged(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            source, target = self.retarget_fixture()
+            source_path = folder / 'source.json'
+            target_path = folder / 'target.json'
+            output_path = folder / 'retargeted.json'
+            source_path.write_text(json.dumps(source), encoding='utf-8')
+            target_path.write_text(json.dumps(target), encoding='utf-8')
+            originals = source_path.read_bytes(), target_path.read_bytes()
+
+            preview = subprocess.run(
+                [
+                    sys.executable, str(HERE / 'rig_tools.py'), str(source_path),
+                    '--retarget', str(target_path), '--json',
+                ],
+                capture_output=True, text=True,
+            )
+            preview_report = json.loads(preview.stdout)
+            self.assertEqual(preview.returncode, 0, preview.stderr)
+            self.assertTrue(preview_report['success'])
+            self.assertNotIn('exported_to', preview_report)
+            self.assertFalse(output_path.exists())
+
+            exported = subprocess.run(
+                [
+                    sys.executable, str(HERE / 'rig_tools.py'), str(source_path),
+                    '--retarget', str(target_path), '--output', str(output_path), '--json',
+                ],
+                capture_output=True, text=True,
+            )
+            export_report = json.loads(exported.stdout)
+            self.assertEqual(exported.returncode, 0, exported.stderr)
+            self.assertEqual(export_report['exported_to'], str(output_path))
+            output = json.loads(output_path.read_text(encoding='utf-8'))
+            self.assertEqual(output['bones'], target['bones'])
+            self.assertEqual(output['clips'][0]['tracks'][0]['keys'][1]['rotation'], -15)
+            self.assertEqual((source_path.read_bytes(), target_path.read_bytes()), originals)
+
+    def test_cli_retarget_refuses_to_overwrite_an_existing_export(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            source, target = self.retarget_fixture()
+            source_path = folder / 'source.json'
+            target_path = folder / 'target.json'
+            output_path = folder / 'retargeted.json'
+            source_path.write_text(json.dumps(source), encoding='utf-8')
+            target_path.write_text(json.dumps(target), encoding='utf-8')
+            original_output = b'keep this file'
+            output_path.write_bytes(original_output)
+            result = subprocess.run(
+                [
+                    sys.executable, str(HERE / 'rig_tools.py'), str(source_path),
+                    '--retarget', str(target_path), '--output', str(output_path), '--json',
+                ],
+                capture_output=True, text=True,
+            )
+            report = json.loads(result.stdout)
+            self.assertEqual(result.returncode, 2)
+            self.assertFalse(report['success'])
+            self.assertEqual(output_path.read_bytes(), original_output)
+            self.assertTrue(any(item['code'] == 'export_failed' for item in report['errors']))
 
 
 if __name__ == '__main__':

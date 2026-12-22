@@ -1,6 +1,6 @@
 # NEOSADA Rig Tools
 
-**Version 0.3.0 Stages 1-4** - independent rig, animation, and optional mesh/skin-weight data validator, analyzer, compatibility checker, and conservative repair tool.
+**Version 0.4.0 Stage 5** - independent rig validator, analyzer, conservative repair tool, and data-level animation retargeter.
 
 A small command-line utility for checking skeletal hierarchies and rotation keyframes before import into an animation pipeline. It uses only the Python standard library and does not include or use source code, assets, or runtime components from NEOSADA ENGINE or any third-party proprietary product.
 
@@ -15,6 +15,7 @@ python rig_tools.py example.json --analyze
 python rig_tools.py example.json --analyze --json
 python rig_tools.py rig-with-meshes.json --analyze --weight-tolerance 0.005
 python rig_tools.py source-rig.json --analyze --compare target-rig.json
+python rig_tools.py source-rig.json --retarget target-rig.json --json
 python rig_tools.py rig.json --fix --dry-run
 python rig_tools.py rig.json --fix --dry-run --json
 python rig_tools.py rig.json --fix
@@ -157,6 +158,26 @@ python rig_tools.py source.json --analyze --compare target.json \
 ```
 
 The report includes the selected mapping, unmapped bones, hierarchy mismatches, and checks whether sampled source rotations exceed available target rotation limits. Findings do not modify either rig or animation. A missing target limit is reported as unavailable data, not inferred. Compatibility is structural and based on sampled rotations; it does not calculate transforms, retarget coordinate systems, compare bind poses, or guarantee equivalent motion. The Python API exposes `load_profile(path)` and `compare_rigs(source, target, bone_mapping=None)` for integration without introducing another engine.
+
+## Animation retargeting (Stage 5)
+
+Retargeting creates an in-memory v1 document using the target skeleton and the source clips. It never edits the source or target objects/files. Preview first; export is optional and writes a new file without replacing an existing path:
+
+```sh
+python rig_tools.py source-animation.json --retarget target-rig.json --json
+python rig_tools.py source-animation.json --retarget target-rig.json \
+  --bone-map bone-map.json --output retargeted-animation.json --json
+```
+
+By default only unique exact bone names are matched. A custom `--bone-map` uses the same source-name to target-name JSON object as `--compare`. Every animated bone must map one-to-one, and each animated bone's parent must map to the target bone's actual parent. Incompatible/missing mappings, unsupported pose data, and target joint-limit violations block the complete export; tracks are never silently dropped or clamped. A successful export contains the target rig and its non-animation data, with `clips` replaced by the retargeted source clips. `--output` refuses to overwrite an existing file.
+
+The scalar rotation-channel convention remains format v1. Optional `rest_rotation` (degrees) on both mapped bones applies a rest-relative offset; if neither provides it, the scalar is copied without pose correction and a warning is emitted. Optional finite `rotation_axis: [x, y, z]` vectors on both bones permit sign correction for parallel or antiparallel axes. Non-parallel axes block export because one scalar cannot represent a general orientation conversion.
+
+Animated `position: [x, y, z]` keys are scaled only when the source clip explicitly declares `"position_space": "local"`. The source and target bones must then provide finite local `rest_position` vectors; position deltas from source rest are scaled by `target.length / source.length` and offset from target rest. Optional matching `coordinate_frame` identifiers validate the coordinate frame; absent identifiers cause a warning and components are assumed aligned. The mapped parent hierarchy must match, so the tool does not compose or decompose transforms across changed hierarchies.
+
+The Python API is `retarget_animation(source, target, bone_mapping=None, *, axis_tolerance_degrees=1.0)`, returning a `RetargetResult` with diagnostics, a summary including the selected mapping, and `.data` only when no blocking errors occurred. `write_retargeted(path, result)` performs the create-only JSON export. The API is intended as a documented data-level integration boundary for future NEOSADA ENGINE R7 CLEAN integration, not as engine code.
+
+**Retargeting limits:** this implementation does not evaluate world transforms, quaternions, multi-axis rotations, IK, bind poses, interpolation between samples, root-motion semantics, or arbitrary coordinate-basis rotations. Local position adaptation assumes aligned coordinate components and a compatible one-to-one hierarchy. It is not a general-purpose animation engine and does not guarantee visually equivalent motion.
 
 ## Automatic repair mode
 
