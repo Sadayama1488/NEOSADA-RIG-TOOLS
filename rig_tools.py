@@ -63,6 +63,20 @@ class RetargetResult:
     summary: dict[str, Any]
 
 
+@dataclass
+class R7AdapterResult:
+    data: dict[str, Any] | None
+    diagnostics: list[Diagnostic]
+    summary: dict[str, Any]
+
+
+@dataclass
+class R7CompatibilityResult:
+    compatible: bool
+    diagnostics: list[Diagnostic]
+    summary: dict[str, Any]
+
+
 @dataclass(frozen=True)
 class FileSnapshot:
     device: int
@@ -1704,6 +1718,760 @@ def retarget_animation(
     return RetargetResult(output, diagnostics, summary)
 
 
+_R7_ADAPTER_KEY = '_r7_adapter'
+_R7_PASSTHROUGH_FIELDS = ('meshes', 'drawables', 'slots', 'overlays', 'physics')
+
+
+def import_r7_rig(r7_rig: Any) -> R7AdapterResult:
+    """Convert the documented R7 bone dictionary subset into a format-v1 rig."""
+    diagnostics: list[Diagnostic] = []
+    summary = {'bones': 0, 'opaque_fields_preserved': 0}
+
+    def report(severity: str, code: str, path: str, reason: str, recommendation: str) -> None:
+        diagnostics.append(Diagnostic(severity, code, path, reason, recommendation))
+
+    if not isinstance(r7_rig, dict):
+        report(
+            'error', 'invalid_r7_rig', '$',
+            'R7 rig must be a JSON object.',
+            'Provide an R7 rig object whose bones property is a name-to-bone dictionary.',
+        )
+        return R7AdapterResult(None, diagnostics, summary)
+    raw_bones = r7_rig.get('bones')
+    if not isinstance(raw_bones, dict):
+        report(
+            'error', 'invalid_r7_bones', 'bones',
+            'R7 bones must be a dictionary keyed by bone name.',
+            'Provide bones as a JSON object with one bone object per name.',
+        )
+        return R7AdapterResult(None, diagnostics, summary)
+
+    source_fields = {
+        key: copy.deepcopy(value)
+        for key, value in r7_rig.items()
+        if key in ('version', 'clips', _R7_ADAPTER_KEY)
+    }
+    converted: dict[str, Any] = {
+        key: copy.deepcopy(value)
+        for key, value in r7_rig.items()
+        if key not in ('bones', 'version', 'clips', _R7_ADAPTER_KEY)
+    }
+    converted['version'] = 1
+    converted['bones'] = []
+    converted[_R7_ADAPTER_KEY] = {
+        'format': 'NEOSADA_R7_CLEAN_JSON',
+        'source_fields': source_fields,
+        'bone_order': list(raw_bones),
+    }
+
+    mapped_fields = {'parent', 'length', 'restAngle', 'limits'}
+    for bone_name, raw_bone in raw_bones.items():
+        path = f'bones.{bone_name}'
+        if not name_ok(bone_name):
+            report(
+                'error', 'invalid_r7_bone_name', 'bones',
+                f'R7 bone key {bone_name!r} is not a non-empty name.',
+                'Use a unique, non-empty dictionary key for every bone.',
+            )
+            continue
+        if not isinstance(raw_bone, dict):
+            report(
+                'error', 'invalid_r7_bone', path,
+                'R7 bone entry must be an object.',
+                'Provide a bone object containing parent and length fields.',
+            )
+            continue
+        bone: dict[str, Any] = {'name': bone_name}
+        if 'parent' not in raw_bone:
+            report(
+                'error', 'missing_r7_parent', f'{path}.parent',
+                'R7 bone has no parent field.',
+                'Specify a parent bone name or null for a root.',
+            )
+        else:
+            bone['parent'] = copy.deepcopy(raw_bone['parent'])
+        if 'length' not in raw_bone or not finite_number(raw_bone.get('length')) or raw_bone['length'] < 0:
+            report(
+                'error', 'invalid_r7_bone_length', f'{path}.length',
+                'R7 bone length must be a finite non-negative number.',
+                'Provide a finite non-negative length.',
+            )
+        else:
+            bone['length'] = copy.deepcopy(raw_bone['length'])
+        if 'restAngle' in raw_bone:
+            if not finite_number(raw_bone['restAngle']):
+                report(
+                    'error', 'invalid_r7_rest_angle', f'{path}.restAngle',
+                    'R7 restAngle must be a finite scalar angle.',
+                    'Provide a finite restAngle or omit the optional field.',
+                )
+            else:
+                bone['rest_rotation'] = copy.deepcopy(raw_bone['restAngle'])
+        if 'limits' in raw_bone:
+            limits = raw_bone['limits']
+            if not (isinstance(limits, list) and len(limits) == 2
+                    and all(finite_number(value) for value in limits)
+                    and limits[0] <= limits[1]):
+                report(
+                    'error', 'invalid_r7_limits', f'{path}.limits',
+                    'R7 limits must be ordered finite [min, max] scalar angles.',
+                    'Provide a valid two-value limits array or omit it.',
+                )
+            else:
+                bone['rotation_limits'] = copy.deepcopy(limits)
+
+        opaque_fields = {
+            key: copy.deepcopy(value)
+            for key, value in raw_bone.items()
+            if key not in mapped_fields
+        }
+        v1_bone_fields = {
+            'name', 'parent', 'length', 'rest_rotation', 'rotation_limits',
+            _R7_ADAPTER_KEY,
+        }
+        bone.update({
+            key: copy.deepcopy(value)
+            for key, value in opaque_fields.items()
+            if key not in v1_bone_fields
+        })
+        bone[_R7_ADAPTER_KEY] = {'opaque_fields': opaque_fields}
+        summary['opaque_fields_preserved'] += len(opaque_fields)
+        if 'pivot' in opaque_fields:
+            report(
+                'info', 'r7_pivot_preserved', f'{path}.pivot',
+                'R7 pivot was preserved verbatim as opaque metadata; it was not coerced into a v1 3D position.',
+                'Interpret pivot units and dimensionality in the consuming engine integration.',
+            )
+        converted['bones'].append(bone)
+        summary['bones'] += 1
+
+    for field in _R7_PASSTHROUGH_FIELDS:
+        if field in r7_rig:
+            report(
+                'info', 'r7_field_preserved', field,
+                f'R7 {field} data was copied unchanged; its engine-specific semantics were not interpreted.',
+                'Use the engine integration layer to interpret this preserved field.',
+            )
+    if summary['opaque_fields_preserved']:
+        report(
+            'info', 'r7_opaque_data_preserved', 'bones',
+            f'Preserved {summary["opaque_fields_preserved"]} unconverted bone field(s) in the imported v1 document.',
+            'Opaque fields are retained for round-trip export, not validated or executed by this tool.',
+        )
+    for issue in validate(converted):
+        report(
+            'error', 'invalid_imported_v1_rig', issue.path,
+            issue.message, 'Correct the R7 source data so it can be represented as a valid format-v1 rig.',
+        )
+    if any(item.severity == 'error' for item in diagnostics):
+        return R7AdapterResult(None, diagnostics, summary)
+    return R7AdapterResult(converted, diagnostics, summary)
+
+
+def export_r7_rig(v1_rig: Any) -> R7AdapterResult:
+    """Convert a v1 rig to an R7 bone dictionary while retaining opaque fields."""
+    diagnostics: list[Diagnostic] = []
+    summary = {'bones': 0, 'opaque_fields_preserved': 0}
+
+    def report(severity: str, code: str, path: str, reason: str, recommendation: str) -> None:
+        diagnostics.append(Diagnostic(severity, code, path, reason, recommendation))
+
+    issues = validate(v1_rig)
+    for issue in issues:
+        report('error', 'invalid_v1_rig', issue.path, issue.message,
+               'Correct the v1 document before exporting it to R7.')
+    if issues:
+        return R7AdapterResult(None, diagnostics, summary)
+
+    metadata = v1_rig.get(_R7_ADAPTER_KEY, {})
+    source_fields = metadata.get('source_fields', {}) if isinstance(metadata, dict) else {}
+    if not isinstance(source_fields, dict):
+        source_fields = {}
+        report(
+            'warning', 'invalid_r7_adapter_metadata', _R7_ADAPTER_KEY,
+            'R7 source-field metadata is malformed and cannot be restored.',
+            'Restore valid adapter metadata or export the v1 fields available.',
+        )
+    output: dict[str, Any] = copy.deepcopy(source_fields)
+    v1_reserved = {'version', 'bones', 'clips', _R7_ADAPTER_KEY}
+    for key, value in v1_rig.items():
+        if key not in v1_reserved:
+            output[key] = copy.deepcopy(value)
+    if isinstance(metadata, dict) and 'source_fields' in metadata:
+        if 'version' not in source_fields:
+            output.pop('version', None)
+    bones: dict[str, Any] = {}
+    v1_bone_reserved = {
+        'name', 'parent', 'length', 'rest_rotation', 'rotation_limits',
+        _R7_ADAPTER_KEY,
+    }
+    for bone in v1_rig['bones']:
+        name = bone['name']
+        bone_metadata = bone.get(_R7_ADAPTER_KEY, {})
+        opaque_fields = (
+            bone_metadata.get('opaque_fields', {})
+            if isinstance(bone_metadata, dict) else {}
+        )
+        if not isinstance(opaque_fields, dict):
+            opaque_fields = {}
+            report(
+                'warning', 'invalid_r7_bone_metadata', f'bones.{name}.{_R7_ADAPTER_KEY}',
+                'Opaque R7 bone fields are malformed and cannot be restored.',
+                'Restore valid per-bone adapter metadata or supply current v1 extension fields.',
+            )
+        r7_bone = copy.deepcopy(opaque_fields)
+        for key, value in bone.items():
+            if key not in v1_bone_reserved:
+                r7_bone[key] = copy.deepcopy(value)
+        if 'name' in r7_bone:
+            r7_bone['name'] = name
+        r7_bone['parent'] = copy.deepcopy(bone['parent'])
+        r7_bone['length'] = copy.deepcopy(bone['length'])
+        if 'rest_rotation' in bone:
+            r7_bone['restAngle'] = copy.deepcopy(bone['rest_rotation'])
+        else:
+            r7_bone.pop('restAngle', None)
+        if 'rotation_limits' in bone:
+            r7_bone['limits'] = copy.deepcopy(bone['rotation_limits'])
+        else:
+            r7_bone.pop('limits', None)
+        bones[name] = r7_bone
+        summary['bones'] += 1
+        summary['opaque_fields_preserved'] += len(opaque_fields)
+    output['bones'] = bones
+    for field in _R7_PASSTHROUGH_FIELDS:
+        if field in output:
+            report(
+                'info', 'r7_field_preserved', field,
+                f'R7 {field} data is retained without interpreting engine-specific semantics.',
+                'Use the engine integration layer to interpret this preserved field.',
+            )
+    return R7AdapterResult(output, diagnostics, summary)
+
+
+def import_r7_animation(
+        r7_animation: Any, v1_rig: Any, *, name: str | None = None) -> R7AdapterResult:
+    """Convert supported R7 ``duration/loop/bones`` animation data to one v1 clip."""
+    diagnostics: list[Diagnostic] = []
+    summary = {'tracks': 0, 'keys': 0, 'opaque_fields_preserved': 0}
+
+    def report(severity: str, code: str, path: str, reason: str, recommendation: str) -> None:
+        diagnostics.append(Diagnostic(severity, code, path, reason, recommendation))
+
+    if not isinstance(v1_rig, dict) or not isinstance(v1_rig.get('bones'), list):
+        report(
+            'error', 'invalid_v1_rig_for_animation', 'bones',
+            'A converted v1 rig is required to validate R7 animation bone references.',
+            'Import a valid R7 rig first and pass its v1 document.',
+        )
+        return R7AdapterResult(None, diagnostics, summary)
+    if not isinstance(r7_animation, dict):
+        report(
+            'error', 'invalid_r7_animation', '$',
+            'R7 animation must be a JSON object.',
+            'Provide duration and a bones dictionary containing key arrays.',
+        )
+        return R7AdapterResult(None, diagnostics, summary)
+    duration = r7_animation.get('duration')
+    if not finite_number(duration) or duration <= 0:
+        report(
+            'error', 'invalid_r7_animation_duration', 'duration',
+            'R7 animation duration must be a finite positive number.',
+            'Provide a positive duration in seconds.',
+        )
+    animation_name = r7_animation.get('name', name)
+    if not name_ok(animation_name):
+        report(
+            'error', 'missing_r7_animation_name', 'name',
+            'A non-empty animation name is required to create a v1 clip.',
+            'Supply a name in the R7 object or with the API name argument.',
+        )
+    if 'loop' in r7_animation and type(r7_animation['loop']) is not bool:
+        report(
+            'error', 'invalid_r7_animation_loop', 'loop',
+            'R7 loop must be a boolean when present.',
+            'Use true or false for the optional loop flag.',
+        )
+    r7_tracks = r7_animation.get('bones')
+    if not isinstance(r7_tracks, dict):
+        report(
+            'error', 'invalid_r7_animation_bones', 'bones',
+            'R7 animation bones must be a dictionary keyed by bone name.',
+            'Provide each track as an array of key objects or an object containing a keys array.',
+        )
+        return R7AdapterResult(None, diagnostics, summary)
+
+    rig_names = {
+        bone.get('name') for bone in v1_rig['bones']
+        if isinstance(bone, dict) and name_ok(bone.get('name'))
+    }
+    mapped_animation_fields = {'name', 'duration', 'loop', 'bones'}
+    opaque_animation_fields = {
+        key: copy.deepcopy(value)
+        for key, value in r7_animation.items()
+        if key not in mapped_animation_fields
+    }
+    clip: dict[str, Any] = {
+        'name': animation_name,
+        'duration': copy.deepcopy(duration),
+        'tracks': [],
+        _R7_ADAPTER_KEY: {'source_fields': opaque_animation_fields},
+    }
+    if 'loop' in r7_animation and type(r7_animation['loop']) is bool:
+        clip['loop'] = r7_animation['loop']
+    v1_clip_fields = {'name', 'duration', 'loop', 'tracks', _R7_ADAPTER_KEY}
+    clip.update({
+        key: copy.deepcopy(value)
+        for key, value in opaque_animation_fields.items()
+        if key not in v1_clip_fields
+    })
+    summary['opaque_fields_preserved'] += len(opaque_animation_fields)
+
+    for bone_name, raw_track in r7_tracks.items():
+        path = f'bones.{bone_name}'
+        if not name_ok(bone_name):
+            report(
+                'error', 'invalid_r7_animation_bone_name', 'bones',
+                f'R7 animation bone key {bone_name!r} is not a non-empty name.',
+                'Use the exact non-empty name of a rig bone.',
+            )
+            continue
+        if bone_name not in rig_names:
+            report(
+                'error', 'unknown_r7_animation_bone', path,
+                f'Animation track refers to missing rig bone {bone_name!r}.',
+                'Correct the track name or add the intended bone to the R7 rig.',
+            )
+            continue
+        if isinstance(raw_track, list):
+            raw_keys = raw_track
+            track_shape = 'array'
+            opaque_track_fields: dict[str, Any] = {}
+        elif isinstance(raw_track, dict) and isinstance(raw_track.get('keys'), list):
+            raw_keys = raw_track['keys']
+            track_shape = 'object'
+            opaque_track_fields = {
+                key: copy.deepcopy(value)
+                for key, value in raw_track.items() if key != 'keys'
+            }
+        else:
+            report(
+                'error', 'invalid_r7_animation_track', path,
+                'R7 bone track must be an array of key objects or contain a keys array.',
+                'Use the documented R7 keyframe representation.',
+            )
+            continue
+        track: dict[str, Any] = {
+            'bone': bone_name,
+            'keys': [],
+            _R7_ADAPTER_KEY: {
+                'track_shape': track_shape,
+                'source_fields': opaque_track_fields,
+            },
+        }
+        v1_track_fields = {'bone', 'keys', _R7_ADAPTER_KEY}
+        track.update({
+            key: copy.deepcopy(value)
+            for key, value in opaque_track_fields.items()
+            if key not in v1_track_fields
+        })
+        for key_index, raw_key in enumerate(raw_keys):
+            key_path = f'{path}.keys[{key_index}]'
+            if not isinstance(raw_key, dict):
+                report(
+                    'error', 'invalid_r7_animation_key', key_path,
+                    'R7 keyframe must be an object.',
+                    'Provide finite time and angle values in each key object.',
+                )
+                continue
+            angle_key = 'angle' if 'angle' in raw_key else 'rotation'
+            if 'angle' in raw_key and 'rotation' in raw_key:
+                report(
+                    'error', 'ambiguous_r7_key_angle', key_path,
+                    'R7 key contains both angle and rotation channels; the adapter cannot safely choose one.',
+                    'Keep exactly one scalar angle channel per key.',
+                )
+                continue
+            time_value, angle_value = raw_key.get('time'), raw_key.get(angle_key)
+            if not finite_number(time_value):
+                report(
+                    'error', 'invalid_r7_key_time', f'{key_path}.time',
+                    'R7 key time must be finite.',
+                    'Provide a finite key time in seconds.',
+                )
+            if not finite_number(angle_value):
+                report(
+                    'error', 'invalid_r7_key_angle', f'{key_path}.{angle_key}',
+                    'R7 key angle must be a finite scalar.',
+                    'Provide a finite angle in degrees.',
+                )
+            if not finite_number(time_value) or not finite_number(angle_value):
+                continue
+            opaque_key_fields = {
+                key: copy.deepcopy(value)
+                for key, value in raw_key.items()
+                if key not in {'time', 'angle', 'rotation'}
+            }
+            v1_key = {
+                'time': copy.deepcopy(time_value),
+                'rotation': copy.deepcopy(angle_value),
+                _R7_ADAPTER_KEY: {'source_fields': opaque_key_fields},
+            }
+            v1_key.update({
+                key: copy.deepcopy(value)
+                for key, value in opaque_key_fields.items()
+                if key != _R7_ADAPTER_KEY
+            })
+            summary['opaque_fields_preserved'] += len(opaque_key_fields)
+            track['keys'].append(v1_key)
+            summary['keys'] += 1
+        summary['opaque_fields_preserved'] += len(opaque_track_fields)
+        summary['tracks'] += 1
+        clip['tracks'].append(track)
+
+    adapter_info = {
+        'format': 'NEOSADA_R7_CLEAN_JSON',
+        'source_fields': opaque_animation_fields,
+    }
+    clip[_R7_ADAPTER_KEY] = adapter_info
+    check_document = {
+        'version': 1,
+        'bones': v1_rig['bones'],
+        'clips': [clip],
+    }
+    for issue in validate(check_document):
+        report(
+            'error', 'invalid_imported_v1_animation', issue.path,
+            issue.message, 'Correct the R7 animation so it satisfies format-v1 clip requirements.',
+        )
+    for field in ('root_x', 'root_y', 'foot_lock_phases'):
+        if field in opaque_animation_fields:
+            report(
+                'info', 'r7_animation_field_preserved', field,
+                f'R7 {field} data was copied unchanged; no timing or coordinate conversion was applied.',
+                'Interpret this channel in the consuming engine integration.',
+            )
+    if any(item.severity == 'error' for item in diagnostics):
+        return R7AdapterResult(None, diagnostics, summary)
+    return R7AdapterResult(clip, diagnostics, summary)
+
+
+def export_r7_animation(v1_clip: Any) -> R7AdapterResult:
+    """Convert a v1 clip to the supported R7 animation dictionary representation."""
+    diagnostics: list[Diagnostic] = []
+    summary = {'tracks': 0, 'keys': 0, 'opaque_fields_preserved': 0}
+
+    def report(severity: str, code: str, path: str, reason: str, recommendation: str) -> None:
+        diagnostics.append(Diagnostic(severity, code, path, reason, recommendation))
+
+    if not isinstance(v1_clip, dict):
+        report('error', 'invalid_v1_clip', '$', 'V1 clip must be an object.',
+               'Provide a valid v1 clip.')
+        return R7AdapterResult(None, diagnostics, summary)
+    if (not name_ok(v1_clip.get('name')) or not finite_number(v1_clip.get('duration'))
+            or v1_clip['duration'] <= 0 or not isinstance(v1_clip.get('tracks'), list)):
+        report(
+            'error', 'invalid_v1_clip', '$',
+            'V1 clip requires a non-empty name, positive finite duration, and tracks array.',
+            'Correct the clip fields before R7 export.',
+        )
+        return R7AdapterResult(None, diagnostics, summary)
+    if 'loop' in v1_clip and type(v1_clip['loop']) is not bool:
+        report(
+            'error', 'invalid_v1_loop', 'loop',
+            'V1 clip loop metadata must be boolean to export to R7.',
+            'Use true or false or remove the optional field.',
+        )
+
+    metadata = v1_clip.get(_R7_ADAPTER_KEY, {})
+    source_fields = metadata.get('source_fields', {}) if isinstance(metadata, dict) else {}
+    if not isinstance(source_fields, dict):
+        source_fields = {}
+        report(
+            'warning', 'invalid_r7_animation_metadata', _R7_ADAPTER_KEY,
+            'Opaque source animation fields are malformed and cannot be restored.',
+            'Restore valid adapter metadata or export the v1 fields available.',
+        )
+    output = copy.deepcopy(source_fields)
+    mapped_clip_fields = {'name', 'duration', 'loop', 'tracks', _R7_ADAPTER_KEY}
+    for key, value in v1_clip.items():
+        if key not in mapped_clip_fields:
+            output[key] = copy.deepcopy(value)
+    output['name'] = v1_clip['name']
+    output['duration'] = copy.deepcopy(v1_clip['duration'])
+    output.pop('loop', None)
+    if 'loop' in v1_clip and type(v1_clip['loop']) is bool:
+        output['loop'] = v1_clip['loop']
+
+    output_bones: dict[str, Any] = {}
+    for track_index, track in enumerate(v1_clip['tracks']):
+        path = f'tracks[{track_index}]'
+        if not isinstance(track, dict) or not name_ok(track.get('bone')) or not isinstance(track.get('keys'), list):
+            report(
+                'error', 'invalid_v1_track', path,
+                'V1 track requires a non-empty bone name and keys array.',
+                'Correct the track before R7 export.',
+            )
+            continue
+        bone_name = track['bone']
+        if bone_name in output_bones:
+            report(
+                'error', 'duplicate_r7_animation_track', path,
+                f'Multiple v1 tracks target R7 bone {bone_name!r}.',
+                'Combine the tracks before export; R7 bones is keyed by unique bone name.',
+            )
+            continue
+        track_metadata = track.get(_R7_ADAPTER_KEY, {})
+        track_fields = (
+            track_metadata.get('source_fields', {})
+            if isinstance(track_metadata, dict) else {}
+        )
+        if not isinstance(track_fields, dict):
+            track_fields = {}
+            report(
+                'warning', 'invalid_r7_track_metadata', f'{path}.{_R7_ADAPTER_KEY}',
+                'Opaque R7 track fields are malformed and cannot be restored.',
+                'Restore valid track metadata or export the v1 fields available.',
+            )
+        r7_track = copy.deepcopy(track_fields)
+        for key, value in track.items():
+            if key not in {'bone', 'keys', _R7_ADAPTER_KEY}:
+                r7_track[key] = copy.deepcopy(value)
+        if 'bone' in r7_track:
+            r7_track['bone'] = bone_name
+        r7_keys: list[dict[str, Any]] = []
+        for key_index, key in enumerate(track['keys']):
+            key_path = f'{path}.keys[{key_index}]'
+            if (not isinstance(key, dict) or not finite_number(key.get('time'))
+                    or not finite_number(key.get('rotation'))):
+                report(
+                    'error', 'invalid_v1_key', key_path,
+                    'V1 key requires finite time and rotation values.',
+                    'Correct the key before R7 export.',
+                )
+                continue
+            key_metadata = key.get(_R7_ADAPTER_KEY, {})
+            key_fields = (
+                key_metadata.get('source_fields', {})
+                if isinstance(key_metadata, dict) else {}
+            )
+            if not isinstance(key_fields, dict):
+                key_fields = {}
+                report(
+                    'warning', 'invalid_r7_key_metadata', f'{key_path}.{_R7_ADAPTER_KEY}',
+                    'Opaque R7 key fields are malformed and cannot be restored.',
+                    'Restore valid key metadata or export the v1 fields available.',
+                )
+            r7_key = copy.deepcopy(key_fields)
+            for field, value in key.items():
+                if field not in {'time', 'rotation', _R7_ADAPTER_KEY}:
+                    r7_key[field] = copy.deepcopy(value)
+            r7_key['time'] = copy.deepcopy(key['time'])
+            r7_key.pop('rotation', None)
+            r7_key['angle'] = copy.deepcopy(key['rotation'])
+            r7_keys.append(r7_key)
+            summary['keys'] += 1
+
+        shape = track_metadata.get('track_shape') if isinstance(track_metadata, dict) else None
+        if shape == 'array':
+            output_bones[bone_name] = r7_keys
+        else:
+            r7_track['keys'] = r7_keys
+            output_bones[bone_name] = r7_track
+        summary['tracks'] += 1
+        summary['opaque_fields_preserved'] += len(track_fields)
+    output['bones'] = output_bones
+    for field in ('root_x', 'root_y', 'foot_lock_phases'):
+        if field in output:
+            report(
+                'info', 'r7_animation_field_preserved', field,
+                f'R7 {field} data is retained unchanged; it was not retargeted or reinterpreted.',
+                'Interpret this channel in the consuming engine integration.',
+            )
+    if any(item.severity == 'error' for item in diagnostics):
+        return R7AdapterResult(None, diagnostics, summary)
+    return R7AdapterResult(output, diagnostics, summary)
+
+
+def import_r7_document(
+        r7_rig: Any, r7_animations: Any = None) -> R7AdapterResult:
+    """Import an R7 rig and zero or more R7 animations into one v1 document."""
+    rig_result = import_r7_rig(r7_rig)
+    diagnostics = list(rig_result.diagnostics)
+    summary: dict[str, Any] = {
+        'bones': rig_result.summary.get('bones', 0),
+        'clips': 0, 'tracks': 0, 'keys': 0,
+    }
+    if rig_result.data is None:
+        return R7AdapterResult(None, diagnostics, summary)
+    if r7_animations is None:
+        animations: list[Any] = []
+    elif isinstance(r7_animations, list):
+        animations = r7_animations
+    elif isinstance(r7_animations, dict):
+        animations = [r7_animations]
+    else:
+        diagnostics.append(Diagnostic(
+            'error', 'invalid_r7_animation_collection', 'animations',
+            'R7 animations must be an object, an array of animation objects, or omitted.',
+            'Provide one animation object or an array of them.',
+        ))
+        return R7AdapterResult(None, diagnostics, summary)
+
+    converted_clips: list[dict[str, Any]] = []
+    for animation_index, animation in enumerate(animations):
+        generated_name: str | None = None
+        if isinstance(animation, dict) and not name_ok(animation.get('name')):
+            generated_name = f'animation_{animation_index + 1}'
+            diagnostics.append(Diagnostic(
+                'info', 'generated_animation_name', f'animations[{animation_index}].name',
+                f'Assigned deterministic clip name {generated_name!r} because the R7 animation has no usable name.',
+                'Provide an explicit name if this generated label is not suitable.',
+            ))
+        result = import_r7_animation(
+            animation, rig_result.data, name=generated_name,
+        )
+        diagnostics.extend(
+            Diagnostic(
+                item.severity, item.code,
+                f'animations[{animation_index}].{item.path}',
+                item.reason, item.recommendation,
+            )
+            for item in result.diagnostics
+        )
+        if result.data is not None:
+            converted_clips.append(result.data)
+            summary['clips'] += 1
+            summary['tracks'] += result.summary.get('tracks', 0)
+            summary['keys'] += result.summary.get('keys', 0)
+    converted = copy.deepcopy(rig_result.data)
+    converted['clips'] = converted_clips
+    for issue in validate(converted):
+        diagnostics.append(Diagnostic(
+            'error', 'invalid_imported_r7_document', issue.path,
+            issue.message, 'Correct the R7 inputs so the imported document is valid JSON v1.',
+        ))
+    if any(item.severity == 'error' for item in diagnostics):
+        return R7AdapterResult(None, diagnostics, summary)
+    return R7AdapterResult(converted, diagnostics, summary)
+
+
+def export_r7_document(v1_document: Any) -> R7AdapterResult:
+    """Export a v1 document as an R7 ``rig`` plus ``animations`` JSON envelope."""
+    diagnostics: list[Diagnostic] = []
+    if not isinstance(v1_document, dict):
+        return R7AdapterResult(None, [
+            Diagnostic('error', 'invalid_v1_document', '$',
+                       'V1 document must be an object.',
+                       'Provide a valid v1 rig document.'),
+        ], {'bones': 0, 'clips': 0, 'tracks': 0, 'keys': 0})
+    for issue in validate(v1_document):
+        diagnostics.append(Diagnostic(
+            'error', 'invalid_v1_document', issue.path,
+            issue.message, 'Correct the v1 document before exporting it to R7.',
+        ))
+    if any(item.severity == 'error' for item in diagnostics):
+        return R7AdapterResult(None, diagnostics, {
+            'bones': 0, 'clips': 0, 'tracks': 0, 'keys': 0,
+        })
+
+    rig_result = export_r7_rig(v1_document)
+    diagnostics.extend(rig_result.diagnostics)
+    animations: list[dict[str, Any]] = []
+    summary = {
+        'bones': rig_result.summary.get('bones', 0),
+        'clips': 0, 'tracks': 0, 'keys': 0,
+    }
+    for clip_index, clip in enumerate(v1_document.get('clips', [])):
+        result = export_r7_animation(clip)
+        diagnostics.extend(
+            Diagnostic(
+                item.severity, item.code, f'clips[{clip_index}].{item.path}',
+                item.reason, item.recommendation,
+            )
+            for item in result.diagnostics
+        )
+        if result.data is not None:
+            animations.append(result.data)
+            summary['clips'] += 1
+            summary['tracks'] += result.summary.get('tracks', 0)
+            summary['keys'] += result.summary.get('keys', 0)
+    if any(item.severity == 'error' for item in diagnostics):
+        return R7AdapterResult(None, diagnostics, summary)
+    return R7AdapterResult(
+        {'rig': rig_result.data, 'animations': animations},
+        diagnostics, summary,
+    )
+
+
+def diagnose_r7_compatibility(
+        r7_rig: Any, r7_animations: Any = None) -> list[Diagnostic]:
+    """Return import diagnostics without modifying or exporting any input data."""
+    return import_r7_document(r7_rig, r7_animations).diagnostics
+
+
+def diagnose_r7_transfer(
+        source_r7_rig: Any, target_r7_rig: Any, source_r7_animations: Any,
+        bone_mapping: dict[str, str] | None = None) -> R7CompatibilityResult:
+    """Check R7-to-R7 transfer compatibility without producing an export."""
+    source_result = import_r7_document(source_r7_rig, source_r7_animations)
+    target_result = import_r7_rig(target_r7_rig)
+    diagnostics = source_result.diagnostics + target_result.diagnostics
+    summary = {
+        'source_bones': source_result.summary.get('bones', 0),
+        'target_bones': target_result.summary.get('bones', 0),
+        'source_clips': source_result.summary.get('clips', 0),
+    }
+    if source_result.data is None or target_result.data is None:
+        return R7CompatibilityResult(False, diagnostics, summary)
+    comparison = compare_rigs(
+        source_result.data, target_result.data, bone_mapping,
+    )
+    diagnostics.extend(comparison.diagnostics)
+    summary.update(comparison.summary)
+    compatible = not any(item.severity == 'error' for item in diagnostics)
+    summary['compatible'] = compatible
+    return R7CompatibilityResult(compatible, diagnostics, summary)
+
+
+def retarget_r7_document(
+        source_r7_rig: Any, target_r7_rig: Any, source_r7_animations: Any,
+        bone_mapping: dict[str, str] | None = None) -> R7AdapterResult:
+    """Retarget R7 animation data through v1 and convert it back to an R7 envelope."""
+    source_result = import_r7_document(source_r7_rig, source_r7_animations)
+    target_result = import_r7_rig(target_r7_rig)
+    diagnostics = source_result.diagnostics + target_result.diagnostics
+    summary: dict[str, Any] = {
+        'source_bones': source_result.summary.get('bones', 0),
+        'target_bones': target_result.summary.get('bones', 0),
+        'source_clips': source_result.summary.get('clips', 0),
+    }
+    if source_result.data is None or target_result.data is None:
+        return R7AdapterResult(None, diagnostics, summary)
+    retargeted = retarget_animation(
+        source_result.data, target_result.data, bone_mapping,
+    )
+    diagnostics.extend(retargeted.diagnostics)
+    summary.update(retargeted.summary)
+    if retargeted.data is None:
+        return R7AdapterResult(None, diagnostics, summary)
+    for clip_index, clip in enumerate(source_result.data.get('clips', [])):
+        for field in ('root_x', 'root_y', 'foot_lock_phases'):
+            if field in clip:
+                diagnostics.append(Diagnostic(
+                    'warning', 'r7_channel_preserved_not_retargeted',
+                    f'animations[{clip_index}].{field}',
+                    f'R7 {field} data was preserved verbatim and was not retargeted.',
+                    'Review root-motion and foot-lock channels for the target engine before use.',
+                ))
+    exported = export_r7_document(retargeted.data)
+    diagnostics.extend(exported.diagnostics)
+    if exported.data is None:
+        return R7AdapterResult(None, diagnostics, summary)
+    summary['output_clips'] = exported.summary.get('clips', 0)
+    return R7AdapterResult(exported.data, diagnostics, summary)
+
+
 def _safe_to_rename_bones(data: dict) -> bool:
     bones = data.get('bones')
     if not isinstance(bones, list):
@@ -2057,10 +2825,7 @@ def _analysis_payload(result: AnalysisResult) -> dict:
     return payload
 
 
-def write_retargeted(path: str | Path, result: RetargetResult) -> Path:
-    """Create a new JSON export without replacing an existing destination."""
-    if result.data is None or any(item.severity == 'error' for item in result.diagnostics):
-        raise ValueError('retarget result is not exportable')
+def _write_new_json(path: str | Path, data: dict[str, Any]) -> Path:
     destination = Path(path)
     temporary_path: str | None = None
     try:
@@ -2068,7 +2833,7 @@ def write_retargeted(path: str | Path, result: RetargetResult) -> Path:
                 mode='wb', prefix=f'.{destination.name}.', suffix='.tmp',
                 dir=destination.parent, delete=False) as stream:
             temporary_path = stream.name
-            stream.write(_json_bytes(result.data))
+            stream.write(_json_bytes(data))
             stream.flush()
             os.fsync(stream.fileno())
         os.link(temporary_path, destination)
@@ -2079,6 +2844,60 @@ def write_retargeted(path: str | Path, result: RetargetResult) -> Path:
             except FileNotFoundError:
                 pass
     return destination
+
+
+def write_retargeted(path: str | Path, result: RetargetResult) -> Path:
+    """Create a new JSON export without replacing an existing destination."""
+    if result.data is None or any(item.severity == 'error' for item in result.diagnostics):
+        raise ValueError('retarget result is not exportable')
+    return _write_new_json(path, result.data)
+
+
+def write_r7_document(path: str | Path, result: R7AdapterResult) -> Path:
+    """Create a new R7 JSON document without replacing an existing destination."""
+    if result.data is None or any(item.severity == 'error' for item in result.diagnostics):
+        raise ValueError('R7 adapter result is not exportable')
+    return _write_new_json(path, result.data)
+
+
+def _adapter_payload(
+        result: R7AdapterResult, *, exported_to: str | None = None) -> dict:
+    payload: dict[str, Any] = {
+        'success': (
+            result.data is not None
+            and not any(item.severity == 'error' for item in result.diagnostics)
+        ),
+        'summary': result.summary,
+        'errors': [vars(item) for item in result.diagnostics if item.severity == 'error'],
+        'warnings': [vars(item) for item in result.diagnostics if item.severity == 'warning'],
+        'info': [vars(item) for item in result.diagnostics if item.severity == 'info'],
+    }
+    if exported_to is not None:
+        payload['exported_to'] = exported_to
+    return payload
+
+
+def _print_adapter(
+        result: R7AdapterResult, *, as_json: bool = False,
+        exported_to: str | None = None) -> None:
+    payload = _adapter_payload(result, exported_to=exported_to)
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=True))
+        return
+    state = (
+        f'EXPORTED: {exported_to}' if exported_to and payload['success']
+        else 'ADAPTER: success' if payload['success']
+        else 'ADAPTER: blocked'
+    )
+    print(f'{state} — {result.summary}')
+    for severity in ('error', 'warning', 'info'):
+        key = 'info' if severity == 'info' else f'{severity}s'
+        heading = {'error': 'ERRORS', 'warning': 'WARNINGS', 'info': 'INFO'}[severity]
+        items = payload[key]
+        print(f'{heading} ({len(items)})')
+        for item in items:
+            print(f"{item['path']} [{item['code']}]: {item['reason']}")
+            print(f"  Recommendation: {item['recommendation']}")
 
 
 def _retarget_payload(result: RetargetResult, *, exported_to: str | None = None) -> dict:
@@ -2166,8 +2985,15 @@ def main(argv: list[str] | None = None) -> int:
     modes.add_argument('--analyze', action='store_true', help='diagnose hierarchy, proportions, symmetry, and joints')
     modes.add_argument('--retarget', type=Path, metavar='TARGET',
                        help='retarget source animation onto a target rig')
+    modes.add_argument('--r7-import', action='store_true',
+                       help='convert an R7 rig JSON or {rig, animations} envelope to v1')
+    modes.add_argument('--r7-export', action='store_true',
+                       help='convert a v1 document to an R7 {rig, animations} envelope')
     parser.add_argument('--dry-run', action='store_true', help='preview fixes without writing files (requires --fix)')
-    parser.add_argument('--output', type=Path, help='create a new v1 JSON retarget export (requires --retarget)')
+    parser.add_argument(
+        '--output', type=Path,
+        help='create a new JSON export file (requires --retarget, --r7-import, or --r7-export)',
+    )
     parser.add_argument('--profile', type=Path, help='JSON analysis profile with named diagnostic thresholds')
     parser.add_argument('--compare', type=Path, help='compare source rig against a target rig during analysis')
     parser.add_argument('--bone-map', type=Path, help='JSON object mapping source bone names to target names')
@@ -2193,13 +3019,19 @@ def main(argv: list[str] | None = None) -> int:
         parser.error('--profile and --compare require --analyze')
     if args.bone_map and not (args.compare or args.retarget):
         parser.error('--bone-map requires --compare or --retarget')
-    if args.output and not args.retarget:
-        parser.error('--output requires --retarget')
+    adapter_mode = args.r7_import or args.r7_export
+    if args.output and not (args.retarget or adapter_mode):
+        parser.error('--output requires --retarget, --r7-import, or --r7-export')
+    if adapter_mode and args.bone_map:
+        parser.error('--bone-map cannot be used with --r7-import or --r7-export')
     if args.retarget and args.profile:
         parser.error('--profile cannot be combined with --retarget')
-    if args.output and args.retarget:
+    if args.output and (args.retarget or adapter_mode):
         output_path = args.output.resolve()
-        if output_path in (args.file.resolve(), args.retarget.resolve()):
+        protected_paths = [args.file.resolve()]
+        if args.retarget:
+            protected_paths.append(args.retarget.resolve())
+        if output_path in protected_paths:
             parser.error('--output must be different from source and target paths')
     analysis_options = dict(_ANALYSIS_DEFAULTS)
     if args.profile:
@@ -2246,6 +3078,17 @@ def main(argv: list[str] | None = None) -> int:
             )
             _print_retarget(failed, as_json=args.json)
             return 2
+        if adapter_mode:
+            failed = R7AdapterResult(
+                None,
+                [Diagnostic(
+                    'error', 'input_error', '$', f'cannot read JSON: {exc}',
+                    'Check the file path, permissions, encoding, and JSON syntax.',
+                )],
+                {'bones': 0, 'clips': 0, 'tracks': 0, 'keys': 0},
+            )
+            _print_adapter(failed, as_json=args.json)
+            return 2
         if args.analyze:
             result = AnalysisResult(
                 [Diagnostic(
@@ -2265,6 +3108,45 @@ def main(argv: list[str] | None = None) -> int:
         issues = [Issue('$', f'cannot read JSON: {exc}')]
         code = 2
     else:
+        if args.r7_import:
+            if isinstance(data, dict) and isinstance(data.get('rig'), dict):
+                result = import_r7_document(data['rig'], data.get('animations'))
+            else:
+                result = import_r7_document(data)
+            exported_to: str | None = None
+            export_error = False
+            if result.data is not None and args.output:
+                try:
+                    exported_to = str(write_r7_document(args.output, result))
+                except (OSError, ValueError, RecursionError) as exc:
+                    result.diagnostics.append(Diagnostic(
+                        'error', 'export_failed', str(args.output),
+                        f'Could not create v1 import output: {exc}',
+                        'Choose a new writable output path; existing files are never replaced.',
+                    ))
+                    export_error = True
+            _print_adapter(result, as_json=args.json, exported_to=exported_to)
+            if export_error:
+                return 2
+            return 1 if any(item.severity == 'error' for item in result.diagnostics) else 0
+        if args.r7_export:
+            result = export_r7_document(data)
+            exported_to = None
+            export_error = False
+            if result.data is not None and args.output:
+                try:
+                    exported_to = str(write_r7_document(args.output, result))
+                except (OSError, ValueError, RecursionError) as exc:
+                    result.diagnostics.append(Diagnostic(
+                        'error', 'export_failed', str(args.output),
+                        f'Could not create R7 export: {exc}',
+                        'Choose a new writable output path; existing files are never replaced.',
+                    ))
+                    export_error = True
+            _print_adapter(result, as_json=args.json, exported_to=exported_to)
+            if export_error:
+                return 2
+            return 1 if any(item.severity == 'error' for item in result.diagnostics) else 0
         if args.analyze:
             result = analyze(data, **analysis_options)
             if args.compare:

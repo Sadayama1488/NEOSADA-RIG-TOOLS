@@ -2,6 +2,20 @@
 
 All notable changes to NEOSADA Rig Tools are documented in this file.
 
+## [0.5.0 Stage 6] - Unreleased
+
+### Added
+- Added a standard-library R7 JSON adapter for importing/exporting bone dictionaries and supported animation channels through the existing format-v1 model.
+- Preserved pivot, meshes, drawables, slots, overlays, physics, root-motion/foot-lock channels, and other unsupported fields as opaque data for round trips.
+- Added compatibility diagnostics and R7-to-R7 animation transfer using the existing Stage 5 retargeting path, with blocking errors for unsupported or incompatible channel/skeleton data.
+- Added `--r7-import` and `--r7-export` CLI conversion modes with create-only JSON output.
+- Added synthetic adapter tests for field mapping, round trips, opaque data, errors, transfer, input immutability, and CLI conversion.
+- Documented the adapter API and its limits as a JSON boundary for future C++ integration, not a completed engine integration.
+
+### Compatibility
+- Kept the format-v1 schema, existing CLI/API behavior, and Stage 5 retargeting contract unchanged.
+- Added no external dependencies; did not modify the MIT license or NEOSADA copyright and did not use closed engine source or game assets.
+
 ## [0.4.0 Stage 5] - Unreleased
 
 ### Added
