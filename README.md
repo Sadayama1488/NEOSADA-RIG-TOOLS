@@ -1,6 +1,6 @@
 # NEOSADA Rig Tools
 
-**Version 0.2.0** - independent rig and animation data validator with conservative repair support.
+**Version 0.3.0 Stage 1** - independent rig and animation data validator, analyzer, and conservative repair tool.
 
 A small command-line utility for checking skeletal hierarchies and rotation keyframes before import into an animation pipeline. It uses only the Python standard library and does not include or use source code, assets, or runtime components from NEOSADA ENGINE or any third-party proprietary product.
 
@@ -11,6 +11,8 @@ Requires Python 3.10+; no third-party dependencies.
 ```sh
 python rig_tools.py example.json
 python rig_tools.py example.json --json
+python rig_tools.py example.json --analyze
+python rig_tools.py example.json --analyze --json
 python rig_tools.py rig.json --fix --dry-run
 python rig_tools.py rig.json --fix --dry-run --json
 python rig_tools.py rig.json --fix
@@ -26,6 +28,48 @@ Exit codes are preserved for compatibility: `0` for valid input or successful re
 - Animation track references, duplicate tracks, strictly increasing keyframe times.
 - Keyframe times within clip duration and rotations within joint limits.
 - Human-readable errors with exact field paths, or JSON reports for automation.
+
+## Skeleton analysis (`--analyze`)
+
+Analysis is read-only and does not change the input file. It reuses existing validation results instead of repeating their checks, then reports additional structural and heuristic diagnostics.
+
+```sh
+python rig_tools.py example.json --analyze
+python rig_tools.py example.json --analyze --json
+python rig_tools.py rig.json --analyze \
+  --min-parent-child-ratio 0.05 \
+  --max-parent-child-ratio 20 \
+  --max-depth 80 \
+  --symmetry-tolerance 0.08 \
+  --symmetry-axis x \
+  --position-tolerance 0.002
+```
+
+The report groups findings into `errors`, `warnings`, and `info`. Each finding includes a stable diagnostic `code`, data `path`, `reason`, and `recommendation`. JSON output also contains a `summary` with bone/edge/root counts, maximum hierarchy depth and branching, analyzed/skipped proportions, available rotation limits, and identified symmetry pairs. Read errors use the same report categories and return exit code `2`; analysis errors return `1`; warnings and informational findings alone return `0`.
+
+Example diagnostic entry:
+
+```json
+{
+  "severity": "warning",
+  "code": "proportion_outlier",
+  "path": "bones[2].length",
+  "reason": "Child-to-parent length ratio 12 is outside the configured range [0.1, 10].",
+  "recommendation": "Check the relative lengths or adjust --min-parent-child-ratio and --max-parent-child-ratio for this non-human or stylized rig."
+}
+```
+
+Analysis covers:
+
+- The existing validator's hierarchy errors (including missing roots and cycles), plus root and edge counts, maximum depth/branching, and isolated singleton roots. Multiple roots and deep hierarchies are not inherently invalid.
+- Child-to-parent length ratios. Defaults are the configurable generic range `0.1` to `10`; they are not human-body proportions. Zero-length parents are excluded from ratios, and thresholds can be customized for stylized rigs.
+- Left/right name pairs with side markers as tokens at the start or end, including `L_Arm`, `Arm_R`, `LeftArm`, and `right_arm`. Unpaired and ambiguous names are reported as warnings rather than treated as schema errors.
+- Pair length differences using `--symmetry-tolerance` (relative fraction, default `0.05`).
+- Hierarchy depth warnings above `--max-depth` (default `64`).
+- Optional `position: [x, y, z]` coordinates on bone objects. When both sides have valid positions, analysis mirrors the selected `--symmetry-axis` (default `x`) through the coordinate origin and compares with `--position-tolerance` (default `0.001`) in the same units. Invalid provided positions are errors; absent positions are not invented.
+- Existing `rotation_limits`, paired mirrored limits, and unusually wide ranges. Joint-axis conventions may differ, so paired-limit findings are warnings to review, not automatic corrections.
+
+The core v1 validator continues to ignore unknown fields. `--analyze` recognizes the optional `position` extension without changing the JSON v1 schema or the existing `--fix` behavior.
 
 ## Automatic repair mode
 
@@ -52,7 +96,7 @@ A top-level JSON object contains `version: 1`, a non-empty `bones` array, and an
 
 ## Limitations
 
-This is a data validator and conservative repair tool, not a renderer, IK solver or complete animation editor. It validates sampled rotation keys, not motion between keys or collisions. It does not import NEOSADA ENGINE proprietary rig formats directly. No Windows GUI or executable is supplied.
+This is a data validator, structural analyzer, and conservative repair tool, not a renderer, IK solver or complete animation editor. Ratio and symmetry diagnostics are configurable heuristics; they do not impose a canonical anatomy and cannot determine design intent. Position symmetry assumes the selected axis and coordinate origin represent a mirror plane. The tool has no mesh or skin-weight data and does not claim that a mesh is deformed or will deform. It validates sampled rotation keys, not motion between keys or collisions. It does not import NEOSADA ENGINE proprietary rig formats directly. No Windows GUI or executable is supplied.
 
 ## MIT License
 

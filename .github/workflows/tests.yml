@@ -24,5 +24,7 @@ jobs:
         run: python -m unittest -v
       - name: Validate example
         run: python rig_tools.py example.json
+      - name: Analyze example
+        run: python rig_tools.py example.json --analyze --json
       - name: Verify CLI help
         run: python rig_tools.py --help
