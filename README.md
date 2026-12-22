@@ -1,6 +1,6 @@
 # NEOSADA Rig Tools
 
-**Version 0.3.0 Stages 1-3** - independent rig, animation, and optional mesh/skin-weight data validator, analyzer, and conservative repair tool.
+**Version 0.3.0 Stages 1-4** - independent rig, animation, and optional mesh/skin-weight data validator, analyzer, compatibility checker, and conservative repair tool.
 
 A small command-line utility for checking skeletal hierarchies and rotation keyframes before import into an animation pipeline. It uses only the Python standard library and does not include or use source code, assets, or runtime components from NEOSADA ENGINE or any third-party proprietary product.
 
@@ -14,6 +14,7 @@ python rig_tools.py example.json --json
 python rig_tools.py example.json --analyze
 python rig_tools.py example.json --analyze --json
 python rig_tools.py rig-with-meshes.json --analyze --weight-tolerance 0.005
+python rig_tools.py source-rig.json --analyze --compare target-rig.json
 python rig_tools.py rig.json --fix --dry-run
 python rig_tools.py rig.json --fix --dry-run --json
 python rig_tools.py rig.json --fix
@@ -124,6 +125,39 @@ python rig_tools.py character.json --analyze --json --weight-tolerance 0.01
 
 Unbound vertices and normalization findings are warnings, while malformed data and missing references are errors. These checks reason only about supplied binding and weight records: they do not inspect render geometry, execute skinning, or confirm an actual visual deformation defect. `--fix` does not modify mesh data.
 
+## Profiles and rig compatibility
+
+Analysis thresholds can be stored in a JSON profile and reused across rigs. Profiles accept a `name` and a `thresholds` object containing the same options exposed by the analysis CLI; unknown keys and invalid values are rejected. CLI threshold flags override values in the profile.
+
+```json
+{
+  "name": "deep stylized rigs",
+  "thresholds": {
+    "max_depth": 100,
+    "min_parent_child_ratio": 0.02,
+    "max_parent_child_ratio": 50,
+    "weight_tolerance": 0.01
+  }
+}
+```
+
+```sh
+python rig_tools.py source.json --analyze --profile studio-profile.json
+```
+
+Compare source animation with a target skeleton using `--compare`. Without a map, only unique exact bone-name matches are made; no fuzzy name or anatomy assumptions are applied. Supply a JSON object with `--bone-map` to map differing names explicitly:
+
+```json
+{"root": "base", "upper_arm_L": "arm_left"}
+```
+
+```sh
+python rig_tools.py source.json --analyze --compare target.json \
+  --bone-map bone-map.json --profile studio-profile.json --json
+```
+
+The report includes the selected mapping, unmapped bones, hierarchy mismatches, and checks whether sampled source rotations exceed available target rotation limits. Findings do not modify either rig or animation. A missing target limit is reported as unavailable data, not inferred. Compatibility is structural and based on sampled rotations; it does not calculate transforms, retarget coordinate systems, compare bind poses, or guarantee equivalent motion. The Python API exposes `load_profile(path)` and `compare_rigs(source, target, bone_mapping=None)` for integration without introducing another engine.
+
 ## Automatic repair mode
 
 `--fix` makes only deterministic repairs and writes a document only when every remaining validation check passes. A valid document is never rewritten. `--dry-run` previews repairs without creating a backup or writing to the input file.
@@ -149,7 +183,7 @@ A top-level JSON object contains `version: 1`, a non-empty `bones` array, and an
 
 ## Limitations
 
-This is a data validator, structural analyzer, and conservative repair tool, not a renderer, IK solver or complete animation editor. Ratio and symmetry diagnostics are configurable heuristics; they do not impose a canonical anatomy and cannot determine design intent. Position symmetry assumes the selected axis and coordinate origin represent a mirror plane. Mesh diagnostics analyze only optional binding, vertex-position, and weight metadata; they do not perform skinning or confirm visual deformation. It validates sampled animation keys, not motion between keys or collisions. It does not import NEOSADA ENGINE proprietary rig formats directly. No Windows GUI or executable is supplied.
+This is a data validator, structural analyzer, compatibility checker, and conservative repair tool, not a renderer, IK solver or complete animation editor. Ratio and symmetry diagnostics are configurable heuristics; they do not impose a canonical anatomy and cannot determine design intent. Position symmetry assumes the selected axis and coordinate origin represent a mirror plane. Mesh diagnostics analyze only optional binding, vertex-position, and weight metadata; they do not perform skinning or confirm visual deformation. Rig comparison uses explicit or exact-name bone mapping and sampled rotation values; it does not retarget transforms or prove equivalent motion. It validates sampled animation keys, not motion between keys or collisions. It does not import NEOSADA ENGINE proprietary rig formats directly. No Windows GUI or executable is supplied.
 
 ## MIT License
 

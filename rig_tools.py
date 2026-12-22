@@ -53,6 +53,7 @@ class Diagnostic:
 class AnalysisResult:
     diagnostics: list[Diagnostic]
     summary: dict[str, int | float | None]
+    comparison: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -1094,6 +1095,242 @@ def analyze(
     return AnalysisResult(diagnostics, summary)
 
 
+_ANALYSIS_DEFAULTS: dict[str, Any] = {
+    'min_parent_child_ratio': 0.1,
+    'max_parent_child_ratio': 10.0,
+    'max_depth': 64,
+    'symmetry_tolerance': 0.05,
+    'position_tolerance': 0.001,
+    'symmetry_axis': 'x',
+    'max_angular_step_degrees': 120.0,
+    'max_angular_speed_degrees_per_second': 720.0,
+    'max_coordinate_step': None,
+    'jump_ratio': 10.0,
+    'min_key_interval_seconds': 0.0001,
+    'max_key_interval_seconds': 1.0,
+    'loop_angle_tolerance_degrees': 1.0,
+    'loop_position_tolerance': 0.001,
+    'weight_tolerance': 0.001,
+}
+
+
+def load_profile(path: str | Path) -> dict[str, Any]:
+    """Load and validate a JSON analysis profile containing optional thresholds."""
+    try:
+        profile = json.loads(Path(path).read_text(encoding='utf-8'))
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+        raise ValueError(f'cannot read analysis profile: {exc}') from exc
+    if not isinstance(profile, dict):
+        raise ValueError('analysis profile must be a JSON object')
+    if set(profile) - {'name', 'thresholds'}:
+        raise ValueError('analysis profile accepts only name and thresholds fields')
+    if 'name' in profile and not name_ok(profile['name']):
+        raise ValueError('analysis profile name must be a non-empty string')
+    thresholds = profile.get('thresholds', {})
+    if not isinstance(thresholds, dict):
+        raise ValueError('analysis profile thresholds must be an object')
+    unknown = set(thresholds) - set(_ANALYSIS_DEFAULTS)
+    if unknown:
+        raise ValueError(f'unknown analysis profile threshold(s): {", ".join(sorted(unknown))}')
+    options = {**_ANALYSIS_DEFAULTS, **thresholds}
+    try:
+        _validate_analysis_options(**options)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f'invalid analysis profile thresholds: {exc}') from exc
+    return options
+
+
+def compare_rigs(
+        source: Any, target: Any,
+        bone_mapping: dict[str, str] | None = None) -> AnalysisResult:
+    """Compare v1 skeleton topology and sampled source animation against a target rig."""
+    diagnostics: list[Diagnostic] = []
+
+    def report(severity: str, code: str, path: str, reason: str, recommendation: str) -> None:
+        diagnostics.append(Diagnostic(severity, code, path, reason, recommendation))
+
+    def collect(data: Any, side: str) -> tuple[dict[str, dict], dict[str, str | None]]:
+        bones = data.get('bones') if isinstance(data, dict) else None
+        by_name: dict[str, dict] = {}
+        parents: dict[str, str | None] = {}
+        if isinstance(bones, list):
+            entries: dict[str, list[dict]] = {}
+            for bone in bones:
+                if isinstance(bone, dict) and name_ok(bone.get('name')):
+                    entries.setdefault(bone['name'], []).append(bone)
+            for name, named_bones in entries.items():
+                if len(named_bones) != 1:
+                    report(
+                        'error', 'comparison_ambiguous_bone_name', f'{side}.bones',
+                        f'Bone name {name!r} occurs more than once and cannot be mapped unambiguously.',
+                        'Make bone names unique before comparing skeletons.',
+                    )
+                    continue
+                bone = named_bones[0]
+                by_name[name] = bone
+                parent = bone.get('parent')
+                parents[name] = parent if isinstance(parent, str) else None
+        else:
+            report(
+                'error', 'comparison_invalid_bones', f'{side}.bones',
+                'Rig does not provide a bones array for comparison.',
+                'Provide a format-v1 rig with a bones array.',
+            )
+        return by_name, parents
+
+    source_bones, source_parents = collect(source, 'source')
+    target_bones, target_parents = collect(target, 'target')
+    for side, rig, code in (
+            ('source', source, 'comparison_source_invalid'),
+            ('target', target, 'comparison_target_invalid')):
+        for issue in validate(rig):
+            report(
+                'error', code, f'{side}.{issue.path}',
+                issue.message,
+                f'Correct the {side} rig validation error before checking transfer compatibility.',
+            )
+
+    automatic = bone_mapping is None
+    mapping: dict[str, str] = {}
+    if bone_mapping is None:
+        mapping = {
+            name: name for name in sorted(source_bones.keys() & target_bones.keys())
+        }
+    elif not isinstance(bone_mapping, dict):
+        report(
+            'error', 'invalid_bone_mapping', 'comparison.bone_mapping',
+            'Explicit bone mapping must be a JSON object from source names to target names.',
+            'Provide a one-to-one object such as {"source_arm": "target_arm"}.',
+        )
+    else:
+        used_targets: set[str] = set()
+        for source_name, target_name in bone_mapping.items():
+            path = f'comparison.bone_mapping.{source_name}'
+            if not name_ok(source_name) or source_name not in source_bones:
+                report(
+                    'error', 'unknown_source_mapping_bone', path,
+                    f'Source mapping key {source_name!r} is not a named source bone.',
+                    'Map only existing source bone names.',
+                )
+                continue
+            if not name_ok(target_name) or target_name not in target_bones:
+                report(
+                    'error', 'unknown_target_mapping_bone', path,
+                    f'Target mapping value {target_name!r} is not a named target bone.',
+                    'Map to an existing target bone name.',
+                )
+                continue
+            if target_name in used_targets:
+                report(
+                    'error', 'non_unique_bone_mapping', path,
+                    f'Multiple source bones map to target bone {target_name!r}.',
+                    'Use a one-to-one mapping so transfer destinations are unambiguous.',
+                )
+                continue
+            used_targets.add(target_name)
+            mapping[source_name] = target_name
+
+    for source_name in sorted(source_bones.keys() - mapping.keys()):
+        report(
+            'warning', 'unmapped_source_bone', f'source.bones.{source_name}',
+            f'Source bone {source_name!r} has no target mapping.',
+            'Add an explicit mapping if animations using this bone should transfer.',
+        )
+    mapped_target_names = set(mapping.values())
+    for target_name in sorted(target_bones.keys() - mapped_target_names):
+        report(
+            'info', 'unmapped_target_bone', f'target.bones.{target_name}',
+            f'Target bone {target_name!r} is not a destination for any source bone.',
+            'Map it only if it represents a source bone needed by the animation transfer.',
+        )
+
+    for source_name, target_name in sorted(mapping.items()):
+        source_parent = source_parents.get(source_name)
+        target_parent = target_parents.get(target_name)
+        if source_parent is None:
+            if target_parent is not None:
+                report(
+                    'warning', 'root_topology_mismatch', f'target.bones.{target_name}.parent',
+                    f'Source root {source_name!r} maps to target bone {target_name!r}, which has a parent.',
+                    'Review the mapping and hierarchy; root structure differs and may affect transfer.',
+                )
+        elif source_parent not in mapping:
+            report(
+                'warning', 'unmapped_source_parent', f'source.bones.{source_name}.parent',
+                f'Parent {source_parent!r} of mapped source bone {source_name!r} has no mapping.',
+                'Map the parent if matching hierarchy is required for transfer.',
+            )
+        elif mapping[source_parent] != target_parent:
+            report(
+                'warning', 'hierarchy_mapping_mismatch', f'target.bones.{target_name}.parent',
+                f'Mapped source parent {mapping[source_parent]!r} does not match target parent '
+                f'{target_parent!r}.',
+                'Review the bone map or target hierarchy before transferring animation.',
+            )
+
+    clips = source.get('clips', []) if isinstance(source, dict) else []
+    checked_tracks = 0
+    if isinstance(clips, list):
+        for clip_index, clip in enumerate(clips):
+            if not isinstance(clip, dict) or not isinstance(clip.get('tracks'), list):
+                continue
+            for track_index, track in enumerate(clip['tracks']):
+                if not isinstance(track, dict):
+                    continue
+                source_name = track.get('bone')
+                path = f'source.clips[{clip_index}].tracks[{track_index}].bone'
+                if not name_ok(source_name) or source_name not in mapping:
+                    report(
+                        'error', 'animation_track_unmapped', path,
+                        f'Animation track bone {source_name!r} has no target bone mapping.',
+                        'Add a valid one-to-one bone mapping before transferring this track.',
+                    )
+                    continue
+                checked_tracks += 1
+                target_name = mapping[source_name]
+                limits = target_bones[target_name].get('rotation_limits')
+                keys = track.get('keys')
+                if not isinstance(limits, list) or len(limits) != 2 or not all(
+                        finite_number(value) for value in limits):
+                    if isinstance(keys, list) and keys:
+                        report(
+                            'info', 'target_joint_limits_unavailable', f'target.bones.{target_name}.rotation_limits',
+                            f'Target bone {target_name!r} has no usable rotation limits; sampled track range was not checked.',
+                            'Add target rotation limits if range compatibility should be assessed.',
+                        )
+                    continue
+                for key_index, key in enumerate(keys if isinstance(keys, list) else []):
+                    if not isinstance(key, dict) or not finite_number(key.get('rotation')):
+                        continue
+                    rotation = key['rotation']
+                    if rotation < limits[0] or rotation > limits[1]:
+                        report(
+                            'warning', 'target_joint_limit_exceeded',
+                            f'source.clips[{clip_index}].tracks[{track_index}].keys[{key_index}].rotation',
+                            f'Sampled rotation {rotation:g} degrees is outside target bone {target_name!r} '
+                            f'limits [{limits[0]:g}, {limits[1]:g}].',
+                            'Review the target joint range or retargeting convention; no animation was changed.',
+                        )
+
+    diagnostics.append(Diagnostic(
+        'info', 'rig_comparison_summary', 'comparison',
+        f'Mapped {len(mapping)} of {len(source_bones)} source bones to {len(target_bones)} target bones; '
+        f'checked {checked_tracks} mapped animation tracks.',
+        'Treat topology and sampled-range findings as compatibility guidance, not proof of identical motion.',
+    ))
+    return AnalysisResult(diagnostics, {
+        'source_bones': len(source_bones),
+        'target_bones': len(target_bones),
+        'mapped_bones': len(mapping),
+        'checked_animation_tracks': checked_tracks,
+    }, {
+        'automatic_exact_name_mapping': automatic,
+        'bone_mapping': mapping,
+        'unmapped_source_bones': sorted(source_bones.keys() - mapping.keys()),
+        'unmapped_target_bones': sorted(target_bones.keys() - mapped_target_names),
+    })
+
+
 def _safe_to_rename_bones(data: dict) -> bool:
     bones = data.get('bones')
     if not isinstance(bones, list):
@@ -1436,12 +1673,15 @@ def _print_fix_report(
 
 
 def _analysis_payload(result: AnalysisResult) -> dict:
-    return {
+    payload = {
         'summary': result.summary,
         'errors': [vars(item) for item in result.diagnostics if item.severity == 'error'],
         'warnings': [vars(item) for item in result.diagnostics if item.severity == 'warning'],
         'info': [vars(item) for item in result.diagnostics if item.severity == 'info'],
     }
+    if result.comparison is not None:
+        payload['comparison'] = result.comparison
+    return payload
 
 
 def _print_analysis(result: AnalysisResult, *, as_json: bool = False) -> None:
@@ -1456,6 +1696,18 @@ def _print_analysis(result: AnalysisResult, *, as_json: bool = False) -> None:
         f"{summary['roots']} roots, maximum depth {summary['max_depth']}, "
         f"{summary['symmetry_pairs']} symmetry pairs"
     )
+    if result.comparison is not None:
+        comparison_summary = result.comparison['summary']
+        mapping_mode = (
+            'exact-name automatic' if result.comparison['automatic_exact_name_mapping']
+            else 'explicit'
+        )
+        print(
+            'COMPARISON: '
+            f"{comparison_summary['mapped_bones']} mapped bones "
+            f"({mapping_mode}), "
+            f"{comparison_summary['checked_animation_tracks']} animation tracks checked"
+        )
     for severity in ('error', 'warning', 'info'):
         key = 'info' if severity == 'info' else f'{severity}s'
         items = payload[key]
@@ -1474,39 +1726,55 @@ def main(argv: list[str] | None = None) -> int:
     modes.add_argument('--fix', action='store_true', help='safely fix supported issues in place')
     modes.add_argument('--analyze', action='store_true', help='diagnose hierarchy, proportions, symmetry, and joints')
     parser.add_argument('--dry-run', action='store_true', help='preview fixes without writing files (requires --fix)')
-    parser.add_argument('--min-parent-child-ratio', type=float, default=0.1)
-    parser.add_argument('--max-parent-child-ratio', type=float, default=10.0)
-    parser.add_argument('--max-depth', type=int, default=64)
-    parser.add_argument('--symmetry-tolerance', type=float, default=0.05)
-    parser.add_argument('--position-tolerance', type=float, default=0.001)
-    parser.add_argument('--symmetry-axis', choices=('x', 'y', 'z'), default='x')
-    parser.add_argument('--max-angular-step-degrees', type=float, default=120.0)
-    parser.add_argument('--max-angular-speed-degrees-per-second', type=float, default=720.0)
+    parser.add_argument('--profile', type=Path, help='JSON analysis profile with named diagnostic thresholds')
+    parser.add_argument('--compare', type=Path, help='compare source rig against a target rig during analysis')
+    parser.add_argument('--bone-map', type=Path, help='JSON object mapping source bone names to target names')
+    parser.add_argument('--min-parent-child-ratio', type=float)
+    parser.add_argument('--max-parent-child-ratio', type=float)
+    parser.add_argument('--max-depth', type=int)
+    parser.add_argument('--symmetry-tolerance', type=float)
+    parser.add_argument('--position-tolerance', type=float)
+    parser.add_argument('--symmetry-axis', choices=('x', 'y', 'z'))
+    parser.add_argument('--max-angular-step-degrees', type=float)
+    parser.add_argument('--max-angular-speed-degrees-per-second', type=float)
     parser.add_argument('--max-coordinate-step', type=float)
-    parser.add_argument('--jump-ratio', type=float, default=10.0)
-    parser.add_argument('--min-key-interval-seconds', type=float, default=0.0001)
-    parser.add_argument('--max-key-interval-seconds', type=float, default=1.0)
-    parser.add_argument('--loop-angle-tolerance-degrees', type=float, default=1.0)
-    parser.add_argument('--loop-position-tolerance', type=float, default=0.001)
-    parser.add_argument('--weight-tolerance', type=float, default=0.001)
+    parser.add_argument('--jump-ratio', type=float)
+    parser.add_argument('--min-key-interval-seconds', type=float)
+    parser.add_argument('--max-key-interval-seconds', type=float)
+    parser.add_argument('--loop-angle-tolerance-degrees', type=float)
+    parser.add_argument('--loop-position-tolerance', type=float)
+    parser.add_argument('--weight-tolerance', type=float)
     args = parser.parse_args(argv)
     if args.dry_run and not args.fix:
         parser.error('--dry-run requires --fix')
-    if args.analyze:
+    if (args.profile or args.compare or args.bone_map) and not args.analyze:
+        parser.error('--profile, --compare, and --bone-map require --analyze')
+    if args.bone_map and not args.compare:
+        parser.error('--bone-map requires --compare')
+    analysis_options = dict(_ANALYSIS_DEFAULTS)
+    if args.profile:
         try:
-            _validate_analysis_options(
-                args.min_parent_child_ratio, args.max_parent_child_ratio,
-                args.max_depth, args.symmetry_tolerance,
-                args.position_tolerance, args.symmetry_axis,
-                args.max_angular_step_degrees,
-                args.max_angular_speed_degrees_per_second,
-                args.max_coordinate_step, args.jump_ratio,
-                args.min_key_interval_seconds, args.max_key_interval_seconds,
-                args.loop_angle_tolerance_degrees, args.loop_position_tolerance,
-                args.weight_tolerance,
-            )
+            analysis_options = load_profile(args.profile)
         except ValueError as exc:
             parser.error(str(exc))
+    for option_name in _ANALYSIS_DEFAULTS:
+        option_value = getattr(args, option_name)
+        if option_value is not None:
+            analysis_options[option_name] = option_value
+    if args.analyze:
+        try:
+            _validate_analysis_options(**analysis_options)
+        except ValueError as exc:
+            parser.error(str(exc))
+    comparison_target: Any = None
+    bone_mapping: Any = None
+    try:
+        if args.compare:
+            comparison_target = json.loads(args.compare.read_text(encoding='utf-8'))
+        if args.bone_map:
+            bone_mapping = json.loads(args.bone_map.read_text(encoding='utf-8'))
+    except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+        parser.error(f'cannot read comparison input: {exc}')
     try:
         original, original_snapshot = _read_stable_file(args.file)
         data = json.loads(original.decode('utf-8'))
@@ -1531,20 +1799,17 @@ def main(argv: list[str] | None = None) -> int:
         code = 2
     else:
         if args.analyze:
-            result = analyze(
-                data, min_parent_child_ratio=args.min_parent_child_ratio,
-                max_parent_child_ratio=args.max_parent_child_ratio, max_depth=args.max_depth,
-                symmetry_tolerance=args.symmetry_tolerance,
-                position_tolerance=args.position_tolerance, symmetry_axis=args.symmetry_axis,
-                max_angular_step_degrees=args.max_angular_step_degrees,
-                max_angular_speed_degrees_per_second=args.max_angular_speed_degrees_per_second,
-                max_coordinate_step=args.max_coordinate_step, jump_ratio=args.jump_ratio,
-                min_key_interval_seconds=args.min_key_interval_seconds,
-                max_key_interval_seconds=args.max_key_interval_seconds,
-                loop_angle_tolerance_degrees=args.loop_angle_tolerance_degrees,
-                loop_position_tolerance=args.loop_position_tolerance,
-                weight_tolerance=args.weight_tolerance,
-            )
+            result = analyze(data, **analysis_options)
+            if args.compare:
+                comparison = compare_rigs(data, comparison_target, bone_mapping)
+                result.diagnostics.extend(
+                    item for item in comparison.diagnostics
+                    if item.code != 'comparison_source_invalid'
+                )
+                result.comparison = {
+                    'summary': comparison.summary,
+                    **(comparison.comparison or {}),
+                }
             _print_analysis(result, as_json=args.json)
             return 1 if any(item.severity == 'error' for item in result.diagnostics) else 0
         if args.fix:

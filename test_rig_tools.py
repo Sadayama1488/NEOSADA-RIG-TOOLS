@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from rig_tools import Issue, analyze, fix_data, validate
+from rig_tools import Issue, analyze, compare_rigs, fix_data, load_profile, validate
 
 HERE = Path(__file__).resolve().parent
 
@@ -39,6 +39,30 @@ class RigTests(unittest.TestCase):
                 ],
             }],
         }
+
+    def rig_pair_fixture(self):
+        source = {
+            'version': 1,
+            'bones': [
+                {'name': 'root', 'parent': None, 'length': 1},
+                {'name': 'arm', 'parent': 'root', 'length': 0.5},
+            ],
+            'clips': [{
+                'name': 'wave', 'duration': 1, 'tracks': [{
+                    'bone': 'arm',
+                    'keys': [{'time': 0, 'rotation': 0}, {'time': 1, 'rotation': 80}],
+                }],
+            }],
+        }
+        target = {
+            'version': 1,
+            'bones': [
+                {'name': 'base', 'parent': None, 'length': 1},
+                {'name': 'hand', 'parent': 'base', 'length': 0.5,
+                 'rotation_limits': [-45, 45]},
+            ],
+        }
+        return source, target
 
     def test_valid(self):
         self.assertEqual(validate(self.data), [])
@@ -977,6 +1001,108 @@ class RigTests(unittest.TestCase):
     def test_analysis_rejects_invalid_weight_tolerance(self):
         with self.assertRaises(ValueError):
             analyze(self.mesh_fixture(), weight_tolerance=-0.1)
+
+    def test_compare_rigs_automatically_maps_only_exact_names(self):
+        source = self.mesh_fixture()
+        target = json.loads(json.dumps(source))
+        result = compare_rigs(source, target)
+        self.assertEqual(result.summary['mapped_bones'], 2)
+        self.assertTrue(result.comparison['automatic_exact_name_mapping'])
+        self.assertEqual(result.comparison['bone_mapping'], {
+            'root': 'root', 'hand': 'hand',
+        })
+        self.assertFalse(any(item.severity == 'error' for item in result.diagnostics))
+
+    def test_compare_rigs_supports_explicit_names_and_checks_target_limits(self):
+        source, target = self.rig_pair_fixture()
+        original_source = json.loads(json.dumps(source))
+        original_target = json.loads(json.dumps(target))
+        result = compare_rigs(source, target, {'root': 'base', 'arm': 'hand'})
+        self.assertEqual(result.summary['mapped_bones'], 2)
+        self.assertEqual(result.summary['checked_animation_tracks'], 1)
+        self.assertTrue(any(item.code == 'target_joint_limit_exceeded'
+                            for item in result.diagnostics))
+        self.assertEqual(source, original_source)
+        self.assertEqual(target, original_target)
+
+    def test_compare_rigs_reports_unmapped_bones_and_hierarchy_mismatch(self):
+        source, target = self.rig_pair_fixture()
+        target['bones'][1]['parent'] = None
+        result = compare_rigs(source, target, {'root': 'base', 'arm': 'hand'})
+        codes = {item.code for item in result.diagnostics}
+        self.assertIn('hierarchy_mapping_mismatch', codes)
+        self.assertEqual(result.comparison['unmapped_source_bones'], [])
+
+        partial = compare_rigs(source, target, {'root': 'base'})
+        partial_codes = {item.code for item in partial.diagnostics}
+        self.assertIn('unmapped_source_bone', partial_codes)
+        self.assertIn('animation_track_unmapped', partial_codes)
+
+    def test_compare_rigs_rejects_ambiguous_mapping_and_reports_invalid_target(self):
+        source, target = self.rig_pair_fixture()
+        target['bones'].append({'name': 'other', 'parent': 'base', 'length': 0.1})
+        target['version'] = 2
+        result = compare_rigs(source, target, {'root': 'base', 'arm': 'base'})
+        codes = {item.code for item in result.diagnostics}
+        self.assertIn('non_unique_bone_mapping', codes)
+        self.assertIn('comparison_target_invalid', codes)
+
+    def test_compare_rigs_handles_malformed_track_names(self):
+        source, target = self.rig_pair_fixture()
+        source['clips'][0]['tracks'][0]['bone'] = []
+        result = compare_rigs(source, target, {'root': 'base', 'arm': 'hand'})
+        self.assertTrue(any(item.code == 'animation_track_unmapped'
+                            for item in result.diagnostics))
+
+    def test_analysis_profiles_load_and_validate_thresholds(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'profile.json'
+            path.write_text(json.dumps({
+                'name': 'stylized rig',
+                'thresholds': {'max_depth': 120, 'weight_tolerance': 0.02},
+            }), encoding='utf-8')
+            options = load_profile(path)
+            self.assertEqual(options['max_depth'], 120)
+            self.assertEqual(options['weight_tolerance'], 0.02)
+            path.write_text(json.dumps({'thresholds': {'unknown_option': 1}}), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'unknown analysis profile threshold'):
+                load_profile(path)
+            path.write_text(json.dumps({'thresholds': {'max_depth': 0}}), encoding='utf-8')
+            with self.assertRaisesRegex(ValueError, 'invalid analysis profile thresholds'):
+                load_profile(path)
+
+    def test_cli_profile_and_comparison_report_are_read_only(self):
+        with tempfile.TemporaryDirectory() as folder:
+            folder = Path(folder)
+            source, target = self.rig_pair_fixture()
+            source_path = folder / 'source.json'
+            target_path = folder / 'target.json'
+            mapping_path = folder / 'mapping.json'
+            profile_path = folder / 'profile.json'
+            source_path.write_text(json.dumps(source), encoding='utf-8')
+            target_path.write_text(json.dumps(target), encoding='utf-8')
+            mapping_path.write_text(json.dumps({'root': 'base', 'arm': 'hand'}), encoding='utf-8')
+            profile_path.write_text(json.dumps({
+                'name': 'review',
+                'thresholds': {'max_depth': 20, 'weight_tolerance': 0.02},
+            }), encoding='utf-8')
+            originals = (source_path.read_bytes(), target_path.read_bytes())
+            run = subprocess.run(
+                [
+                    sys.executable, str(HERE / 'rig_tools.py'), str(source_path),
+                    '--analyze', '--json', '--profile', str(profile_path),
+                    '--compare', str(target_path), '--bone-map', str(mapping_path),
+                ],
+                capture_output=True, text=True,
+            )
+            report = json.loads(run.stdout)
+            self.assertEqual(run.returncode, 0)
+            self.assertEqual(report['comparison']['bone_mapping'], {
+                'root': 'base', 'arm': 'hand',
+            })
+            self.assertTrue(any(item['code'] == 'target_joint_limit_exceeded'
+                                for item in report['warnings']))
+            self.assertEqual((source_path.read_bytes(), target_path.read_bytes()), originals)
 
 
 if __name__ == '__main__':
