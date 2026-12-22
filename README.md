@@ -40,7 +40,9 @@ Supported repairs:
 
 Duplicate bones, clips, and tracks are reported but never removed or merged. Unknown references, conflicting names, cycles, missing required fields, duplicate key times, invalid numbers, and unsupported versions require manual attention.
 
-Before a successful write, the original bytes are copied to a non-overwriting sibling backup (`rig.json.bak`, then `rig.json.bak.1`, etc.). The candidate is written atomically and revalidated from disk. If validation fails or the input changed concurrently, the original or external current bytes are protected from accidental overwrite as described in the CLI report.
+Before a successful write, the original bytes are copied to a non-overwriting sibling backup (`rig.json.bak`, then `rig.json.bak.1`, etc.). The candidate is written atomically and revalidated from disk. Before replacement, the tool checks the original file's bytes and identity again. If validation fails, it restores the original only if the path still points to the exact file identity and bytes installed by this repair. If an external change is detected, the tool refuses to roll back over it and reports the backup path.
+
+**Concurrency limitation:** Python's portable standard library does not provide an atomic compare-and-swap operation for replacing a file. Another process can still change the file in the small interval between the final identity check and `os.replace` (and similarly between the rollback check and rollback replacement). The tool narrows these race windows, checks the file after replacement, and will not knowingly overwrite a detected external change; it cannot guarantee protection against a simultaneous non-cooperating writer in those intervals. Avoid running repair mode while another program is actively editing the same file.
 
 With `--json`, normal reports retain `valid` and `issues`. Fix reports additionally contain `fixed`, `backup`, `dry_run`, and an ordered `fixes` array with `path`, `action`, `before`, `after`, and `status`.
 

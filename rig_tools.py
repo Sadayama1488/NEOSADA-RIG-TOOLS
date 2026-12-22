@@ -38,10 +38,31 @@ class FixResult:
     changed: bool
 
 
+@dataclass(frozen=True)
+class FileSnapshot:
+    device: int
+    inode: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+    mode: int
+
+    @classmethod
+    def from_stat(cls, info: os.stat_result) -> FileSnapshot:
+        return cls(
+            info.st_dev, info.st_ino, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns, stat.S_IMODE(info.st_mode),
+        )
+
+
 class FixWriteError(Exception):
     def __init__(self, message: str, backup: Path | None = None):
         super().__init__(message)
         self.backup = backup
+
+
+class ConcurrentFileChangeError(OSError):
+    pass
 
 
 def finite_number(value: Any) -> bool:
@@ -370,7 +391,44 @@ def _create_backup(path: Path, contents: bytes, mode: int) -> Path:
             raise
 
 
-def _atomic_replace(path: Path, contents: bytes, mode: int) -> None:
+def _read_stable_file(path: Path) -> tuple[bytes, FileSnapshot]:
+    with path.open('rb') as stream:
+        before = FileSnapshot.from_stat(os.fstat(stream.fileno()))
+        contents = stream.read()
+        after = FileSnapshot.from_stat(os.fstat(stream.fileno()))
+    try:
+        current_path = FileSnapshot.from_stat(path.stat())
+    except OSError as exc:
+        raise ConcurrentFileChangeError('input file changed while being read') from exc
+    if before != after or after != current_path or after.size != len(contents):
+        raise ConcurrentFileChangeError('input file changed while being read')
+    return contents, after
+
+
+def _assert_file_version(
+        path: Path, expected: FileSnapshot, contents: bytes, *, identity_only: bool = False) -> None:
+    try:
+        current, current_snapshot = _read_stable_file(path)
+    except OSError as exc:
+        raise OSError('input file changed during repair; refusing to overwrite it') from exc
+    same_version = (
+        (current_snapshot.device, current_snapshot.inode) == (expected.device, expected.inode)
+        if identity_only else current_snapshot == expected
+    )
+    if not same_version or current != contents:
+        raise ConcurrentFileChangeError('input file changed during repair; refusing to overwrite it')
+
+
+def _assert_file_contents(path: Path, contents: bytes) -> None:
+    current, _ = _read_stable_file(path)
+    if current != contents:
+        raise OSError('file contents do not match expected bytes')
+
+
+def _atomic_replace(
+        path: Path, contents: bytes, mode: int, *,
+        expected: FileSnapshot | None = None, expected_contents: bytes | None = None,
+        identity_only: bool = False) -> FileSnapshot:
     temporary_path: str | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -381,8 +439,15 @@ def _atomic_replace(path: Path, contents: bytes, mode: int) -> None:
             stream.flush()
             os.fsync(stream.fileno())
         os.chmod(temporary_path, mode)
+        staged_snapshot = FileSnapshot.from_stat(os.stat(temporary_path))
+        if expected is not None:
+            assert expected_contents is not None
+            _assert_file_version(
+                path, expected, expected_contents, identity_only=identity_only
+            )
         os.replace(temporary_path, path)
         temporary_path = None
+        return staged_snapshot
     finally:
         if temporary_path is not None:
             try:
@@ -395,30 +460,54 @@ def _json_bytes(data: Any) -> bytes:
     return (json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + '\n').encode('utf-8')
 
 
-def _persist_fix(path: Path, original: bytes, result: FixResult) -> Path | None:
+def _persist_fix(
+        path: Path, original: bytes, original_snapshot: FileSnapshot,
+        result: FixResult) -> Path | None:
     if not result.changed:
         return None
-    mode = stat.S_IMODE(path.stat().st_mode)
+    mode = original_snapshot.mode
     candidate = _json_bytes(result.data)
-    if path.read_bytes() != original:
-        raise OSError('input file changed during repair; refusing to overwrite it')
+    _assert_file_version(path, original_snapshot, original)
     backup = _create_backup(path, original, mode)
-    if path.read_bytes() != original:
-        raise FixWriteError('input file changed during backup; refusing to overwrite it', backup)
     try:
-        _atomic_replace(path, candidate, mode)
-        persisted = json.loads(path.read_bytes().decode('utf-8'))
+        _assert_file_version(path, original_snapshot, original)
+    except OSError as exc:
+        raise FixWriteError('input file changed during backup; refusing to overwrite it', backup)
+    installed_snapshot: FileSnapshot | None = None
+    try:
+        installed_snapshot = _atomic_replace(
+            path, candidate, mode,
+            expected=original_snapshot, expected_contents=original,
+        )
+        persisted_bytes, _ = _read_stable_file(path)
+        _assert_file_version(path, installed_snapshot, candidate, identity_only=True)
+        persisted = json.loads(persisted_bytes.decode('utf-8'))
         issues = validate(persisted)
         if issues:
             raise ValueError('final validation failed: ' + '; '.join(
                 f'{issue.path}: {issue.message}' for issue in issues
             ))
+        _assert_file_version(path, installed_snapshot, candidate, identity_only=True)
     except (OSError, UnicodeError, ValueError, RecursionError) as exc:
+        if installed_snapshot is None:
+            try:
+                _assert_file_version(path, original_snapshot, original)
+            except OSError as conflict:
+                raise FixWriteError(
+                    f'{exc}; refusing recovery because the input changed: {conflict}', backup
+                ) from exc
+            raise FixWriteError(str(exc), backup) from exc
         try:
-            if path.read_bytes() != original:
-                _atomic_replace(path, original, mode)
-            if path.read_bytes() != original:
-                raise OSError('restored file does not match original bytes')
+            _assert_file_version(path, installed_snapshot, candidate, identity_only=True)
+            _atomic_replace(
+                path, original, mode,
+                expected=installed_snapshot, expected_contents=candidate, identity_only=True,
+            )
+            _assert_file_contents(path, original)
+        except ConcurrentFileChangeError as conflict:
+            raise FixWriteError(
+                f'{exc}; refusing rollback to preserve concurrent file change: {conflict}', backup
+            ) from exc
         except OSError as restore_error:
             raise FixWriteError(f'{exc}; failed to restore original: {restore_error}', backup) from exc
         raise FixWriteError(str(exc), backup) from exc
@@ -474,7 +563,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run and not args.fix:
         parser.error('--dry-run requires --fix')
     try:
-        original = args.file.read_bytes()
+        original, original_snapshot = _read_stable_file(args.file)
         data = json.loads(original.decode('utf-8'))
     except (OSError, UnicodeError, ValueError, RecursionError) as exc:
         issues = [Issue('$', f'cannot read JSON: {exc}')]
@@ -500,7 +589,7 @@ def main(argv: list[str] | None = None) -> int:
                 _print_fix_report([], fixes, dry_run=True, as_json=args.json)
                 return 0
             try:
-                backup = _persist_fix(args.file, original, result)
+                backup = _persist_fix(args.file, original, original_snapshot, result)
             except (OSError, UnicodeError, ValueError, RecursionError, FixWriteError) as exc:
                 issues = [Issue('$', f'cannot safely write fixed JSON: {exc}')]
                 failed_fixes = [

@@ -384,6 +384,29 @@ class RigTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), concurrent)
             self.assertEqual(list(Path(folder).glob('*.bak*')), [])
 
+    def test_cli_does_not_overwrite_change_before_atomic_write(self):
+        import rig_tools
+        from rig_tools import main
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'rig.json'
+            self.data['bones'][1]['rotation_limits'] = [90, -90]
+            original = json.dumps(self.data).encode()
+            path.write_bytes(original)
+            concurrent = b'{"external":"change-before-replace"}'
+            atomic_replace = rig_tools._atomic_replace
+
+            def race_before_replace(target, contents, mode, **kwargs):
+                if contents != original:
+                    target.write_bytes(concurrent)
+                return atomic_replace(target, contents, mode, **kwargs)
+
+            with mock.patch('rig_tools._atomic_replace', side_effect=race_before_replace):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(main([str(path), '--fix']), 2)
+            self.assertEqual(path.read_bytes(), concurrent)
+            self.assertEqual(path.with_name(path.name + '.bak').read_bytes(), original)
+
     def test_cli_restores_original_after_failed_final_validation(self):
         from rig_tools import main
 
@@ -402,6 +425,70 @@ class RigTests(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(main([str(path), '--fix']), 2)
             self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(path.with_name(path.name + '.bak').read_bytes(), original)
+
+    def test_cli_does_not_rollback_over_external_change_after_validation(self):
+        from rig_tools import main
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'rig.json'
+            self.data['bones'][1]['rotation_limits'] = [90, -90]
+            original = json.dumps(self.data).encode()
+            path.write_bytes(original)
+            concurrent = b'{"external":"changed-after-write"}'
+            calls = 0
+
+            def fail_validation_after_external_change(data):
+                nonlocal calls
+                calls += 1
+                if calls == 3:
+                    path.write_bytes(concurrent)
+                    return [Issue('$', 'simulated final validation failure')]
+                if calls == 1:
+                    return [Issue('bones[1].rotation_limits', 'invalid limits')]
+                return []
+
+            with mock.patch('rig_tools.validate', side_effect=fail_validation_after_external_change):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    self.assertEqual(main([str(path), '--fix', '--json']), 2)
+            self.assertEqual(path.read_bytes(), concurrent)
+            backup = path.with_name(path.name + '.bak')
+            self.assertEqual(backup.read_bytes(), original)
+            report = json.loads(output.getvalue())
+            self.assertEqual(report['backup'], str(backup))
+            self.assertIn('refusing rollback to preserve concurrent file change', report['issues'][0]['message'])
+
+    def test_cli_does_not_overwrite_change_during_rollback(self):
+        import rig_tools
+        from rig_tools import main
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'rig.json'
+            self.data['bones'][1]['rotation_limits'] = [90, -90]
+            original = json.dumps(self.data).encode()
+            path.write_bytes(original)
+            concurrent = b'{"external":"changed-during-rollback"}'
+            atomic_replace = rig_tools._atomic_replace
+            replace_calls = 0
+
+            def race_during_rollback(target, contents, mode, **kwargs):
+                nonlocal replace_calls
+                replace_calls += 1
+                if replace_calls == 2:
+                    target.write_bytes(concurrent)
+                return atomic_replace(target, contents, mode, **kwargs)
+
+            with mock.patch(
+                    'rig_tools.validate',
+                    side_effect=[
+                        [Issue('bones[1].rotation_limits', 'invalid limits')],
+                        [],
+                        [Issue('$', 'simulated final validation failure')],
+                    ]), mock.patch('rig_tools._atomic_replace', side_effect=race_during_rollback):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(main([str(path), '--fix']), 2)
+            self.assertEqual(path.read_bytes(), concurrent)
             self.assertEqual(path.with_name(path.name + '.bak').read_bytes(), original)
 
     def test_cli_invalid_utf8_returns_read_error(self):
