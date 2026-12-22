@@ -21,6 +21,25 @@ class RigTests(unittest.TestCase):
     def check_error(self, phrase):
         self.assertTrue(any(phrase in i.message for i in validate(self.data)), validate(self.data))
 
+    def mesh_fixture(self):
+        return {
+            'version': 1,
+            'bones': [
+                {'name': 'root', 'parent': None, 'length': 0},
+                {'name': 'hand', 'parent': 'root', 'length': 0.3},
+            ],
+            'meshes': [{
+                'name': 'body',
+                'bones': ['root', 'hand'],
+                'vertices': [
+                    {'position': [0, 0, 0], 'weights': [
+                        {'bone': 'root', 'weight': 0.25},
+                        {'bone': 'hand', 'weight': 0.75},
+                    ]},
+                ],
+            }],
+        }
+
     def test_valid(self):
         self.assertEqual(validate(self.data), [])
 
@@ -682,7 +701,7 @@ class RigTests(unittest.TestCase):
             self.assertIn('ANALYSIS:', run.stdout)
             self.assertIn('ERRORS (0)', run.stdout)
             self.assertIn('WARNINGS (0)', run.stdout)
-            self.assertIn('INFO (3)', run.stdout)
+            self.assertIn('INFO (4)', run.stdout)
 
     def test_cli_analyze_malformed_input_uses_analysis_report(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -837,6 +856,127 @@ class RigTests(unittest.TestCase):
             analyze(self.data, max_key_interval_seconds=0)
         with self.assertRaises(ValueError):
             analyze(self.data, max_coordinate_step=float('inf'))
+
+    def test_analysis_accepts_normalized_optional_mesh_weights(self):
+        result = analyze(self.mesh_fixture())
+        self.assertEqual(result.summary['meshes'], 1)
+        self.assertEqual(result.summary['vertices'], 1)
+        self.assertEqual(result.summary['skinned_vertices'], 1)
+        self.assertEqual(result.summary['weight_influences'], 2)
+        self.assertFalse(any(item.severity == 'error' for item in result.diagnostics))
+        self.assertFalse(any(item.code == 'unnormalized_vertex_weights'
+                             for item in result.diagnostics))
+
+    def test_analysis_reports_mesh_bindings_to_missing_rig_bones(self):
+        data = self.mesh_fixture()
+        data['meshes'][0]['bones'].append('missing')
+        data['meshes'][0]['vertices'][0]['weights'].append(
+            {'bone': 'ghost', 'weight': 0.1}
+        )
+        result = analyze(data)
+        codes = {item.code for item in result.diagnostics}
+        self.assertIn('missing_bound_bone', codes)
+        self.assertIn('missing_weight_bone', codes)
+        self.assertIn('weight_bone_not_bound', codes)
+
+    def test_analysis_reports_duplicate_mesh_bindings_and_influences(self):
+        data = self.mesh_fixture()
+        data['meshes'][0]['bones'].append('hand')
+        data['meshes'][0]['vertices'][0]['weights'].append(
+            {'bone': 'hand', 'weight': 0.1}
+        )
+        result = analyze(data)
+        codes = {item.code for item in result.diagnostics}
+        self.assertIn('duplicate_mesh_binding', codes)
+        self.assertIn('duplicate_vertex_influence', codes)
+
+    def test_analysis_reports_invalid_and_unnormalized_vertex_weights(self):
+        data = self.mesh_fixture()
+        data['meshes'][0]['vertices'][0]['weights'] = [
+            {'bone': 'root', 'weight': -0.5},
+            {'bone': 'hand', 'weight': float('nan')},
+        ]
+        result = analyze(data)
+        self.assertGreaterEqual(
+            sum(item.code == 'invalid_vertex_weight' for item in result.diagnostics), 2
+        )
+        data = self.mesh_fixture()
+        data['meshes'][0]['vertices'][0]['weights'][0]['weight'] = 0.4
+        unnormalized = analyze(data)
+        self.assertTrue(any(item.code == 'unnormalized_vertex_weights'
+                            for item in unnormalized.diagnostics))
+        relaxed = analyze(data, weight_tolerance=0.2)
+        self.assertFalse(any(item.code == 'unnormalized_vertex_weights'
+                             for item in relaxed.diagnostics))
+
+    def test_analysis_detects_unbound_vertices_and_unused_bones(self):
+        data = self.mesh_fixture()
+        data['bones'].append({'name': 'prop', 'parent': 'root', 'length': 0.1})
+        data['meshes'][0]['bones'].append('prop')
+        data['meshes'][0]['vertices'].extend([
+            {'position': [1, 0, 0], 'weights': []},
+            {'weights': [{'bone': 'root', 'weight': 0},
+                         {'bone': 'hand', 'weight': 0}]},
+        ])
+        result = analyze(data)
+        self.assertEqual(result.summary['unbound_vertices'], 2)
+        self.assertTrue(any(item.code == 'unbound_vertex' for item in result.diagnostics))
+        self.assertTrue(any(item.code == 'unused_mesh_binding' for item in result.diagnostics))
+
+    def test_analysis_reports_missing_weights_and_malformed_mesh_data(self):
+        data = self.mesh_fixture()
+        data['meshes'][0]['vertices'].append({'position': [0, 0, 0]})
+        data['meshes'][0]['vertices'].append({'position': [0, 0]})
+        result = analyze(data)
+        codes = {item.code for item in result.diagnostics}
+        self.assertIn('unbound_vertex', codes)
+        self.assertIn('invalid_vertex_position', codes)
+
+        data['meshes'] = {}
+        self.assertTrue(any(item.code == 'invalid_mesh_collection'
+                            for item in analyze(data).diagnostics))
+
+    def test_analysis_handles_meshes_without_data_and_duplicate_names(self):
+        no_meshes = analyze(self.data)
+        self.assertTrue(any(item.code == 'mesh_data_unavailable'
+                            for item in no_meshes.diagnostics))
+        data = self.mesh_fixture()
+        data['meshes'].append(dict(data['meshes'][0]))
+        result = analyze(data)
+        self.assertTrue(any(item.code == 'duplicate_mesh_name'
+                            for item in result.diagnostics))
+
+    def test_mesh_diagnostics_do_not_claim_visual_defects_or_mutate_data(self):
+        data = self.mesh_fixture()
+        data['meshes'][0]['vertices'][0]['weights'][0]['weight'] = 0.2
+        original = json.loads(json.dumps(data))
+        result = analyze(data)
+        warning = next(item for item in result.diagnostics
+                       if item.code == 'unnormalized_vertex_weights')
+        self.assertIn('no visual defect was confirmed', warning.recommendation)
+        self.assertEqual(data, original)
+
+    def test_cli_mesh_analysis_is_read_only_and_reports_categories(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'rig.json'
+            data = self.mesh_fixture()
+            data['meshes'][0]['vertices'][0]['weights'][0]['weight'] = 0.2
+            original = json.dumps(data).encode()
+            path.write_bytes(original)
+            run = subprocess.run(
+                [sys.executable, str(HERE / 'rig_tools.py'), str(path), '--analyze', '--json'],
+                capture_output=True, text=True,
+            )
+            report = json.loads(run.stdout)
+            self.assertEqual(run.returncode, 0)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertTrue(any(item['code'] == 'unnormalized_vertex_weights'
+                                for item in report['warnings']))
+            self.assertIn('meshes', report['summary'])
+
+    def test_analysis_rejects_invalid_weight_tolerance(self):
+        with self.assertRaises(ValueError):
+            analyze(self.mesh_fixture(), weight_tolerance=-0.1)
 
 
 if __name__ == '__main__':

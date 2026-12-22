@@ -509,6 +509,244 @@ def analyze_animation(
     return diagnostics
 
 
+def analyze_meshes(
+        data: Any, *, weight_tolerance: float = 0.001) -> tuple[list[Diagnostic], dict[str, int]]:
+    """Diagnose optional mesh skin bindings and per-vertex weights without mutation."""
+    diagnostics: list[Diagnostic] = []
+    summary = {
+        'meshes': 0, 'vertices': 0, 'skinned_vertices': 0,
+        'unbound_vertices': 0, 'weight_influences': 0,
+    }
+    if not finite_number(weight_tolerance) or weight_tolerance < 0:
+        raise ValueError('weight tolerance must be finite and non-negative')
+
+    if not isinstance(data, dict) or 'meshes' not in data:
+        diagnostics.append(Diagnostic(
+            'info', 'mesh_data_unavailable', 'meshes',
+            'No optional mesh data was provided; skin binding and vertex weights were not analyzed.',
+            'Provide meshes using the documented v1 extension schema to enable mesh diagnostics.',
+        ))
+        return diagnostics, summary
+    raw_meshes = data['meshes']
+    if not isinstance(raw_meshes, list):
+        diagnostics.append(Diagnostic(
+            'error', 'invalid_mesh_collection', 'meshes',
+            'Optional meshes data must be an array.',
+            'Provide meshes as an array of mesh objects or omit the optional field.',
+        ))
+        return diagnostics, summary
+    if not raw_meshes:
+        diagnostics.append(Diagnostic(
+            'info', 'mesh_data_unavailable', 'meshes',
+            'The optional meshes array is empty; skin binding and vertex weights were not analyzed.',
+            'Add mesh entries if mesh diagnostics are required.',
+        ))
+        return diagnostics, summary
+
+    raw_bones = data.get('bones', []) if isinstance(data, dict) else []
+    rig_bones = {
+        bone.get('name') for bone in raw_bones
+        if isinstance(raw_bones, list) and isinstance(bone, dict) and name_ok(bone.get('name'))
+    } if isinstance(raw_bones, list) else set()
+    seen_mesh_names: set[str] = set()
+
+    for mesh_index, mesh in enumerate(raw_meshes):
+        mesh_path = f'meshes[{mesh_index}]'
+        summary['meshes'] += 1
+        if not isinstance(mesh, dict):
+            diagnostics.append(Diagnostic(
+                'error', 'invalid_mesh', mesh_path,
+                'Mesh entry must be an object.',
+                'Provide a mesh object with a name, bone bindings, and vertices.',
+            ))
+            continue
+        mesh_name = mesh.get('name')
+        if not name_ok(mesh_name):
+            diagnostics.append(Diagnostic(
+                'error', 'invalid_mesh_name', f'{mesh_path}.name',
+                'Mesh name must be a non-empty string.',
+                'Provide a unique, non-empty mesh name for actionable diagnostics.',
+            ))
+        elif mesh_name in seen_mesh_names:
+            diagnostics.append(Diagnostic(
+                'error', 'duplicate_mesh_name', f'{mesh_path}.name',
+                f'Mesh name {mesh_name!r} is duplicated.',
+                'Give each mesh a distinct name so report paths can be distinguished.',
+            ))
+        else:
+            seen_mesh_names.add(mesh_name)
+
+        mesh_bones = mesh.get('bones')
+        bound_bones: set[str] = set()
+        if not isinstance(mesh_bones, list):
+            diagnostics.append(Diagnostic(
+                'error', 'invalid_mesh_bindings', f'{mesh_path}.bones',
+                'Mesh bone bindings must be an array of rig bone names.',
+                'Provide a bones array listing each bone bound to this mesh.',
+            ))
+        else:
+            for binding_index, bone_name in enumerate(mesh_bones):
+                binding_path = f'{mesh_path}.bones[{binding_index}]'
+                if not name_ok(bone_name):
+                    diagnostics.append(Diagnostic(
+                        'error', 'invalid_mesh_binding', binding_path,
+                        'Mesh bone binding must be a non-empty bone name.',
+                        'Use the exact name of a bone in the rig.',
+                    ))
+                    continue
+                if bone_name in bound_bones:
+                    diagnostics.append(Diagnostic(
+                        'error', 'duplicate_mesh_binding', binding_path,
+                        f'Bone {bone_name!r} is bound more than once to this mesh.',
+                        'Keep each bound bone once in the mesh bones array.',
+                    ))
+                    continue
+                bound_bones.add(bone_name)
+                if bone_name not in rig_bones:
+                    diagnostics.append(Diagnostic(
+                        'error', 'missing_bound_bone', binding_path,
+                        f'Bound bone {bone_name!r} does not exist in the rig.',
+                        'Correct the binding name or add the intended bone to the rig.',
+                    ))
+
+        vertices = mesh.get('vertices')
+        if not isinstance(vertices, list):
+            diagnostics.append(Diagnostic(
+                'error', 'invalid_mesh_vertices', f'{mesh_path}.vertices',
+                'Mesh vertices must be an array.',
+                'Provide vertex objects with optional positions and weight influences.',
+            ))
+            continue
+
+        used_bones: set[str] = set()
+        for vertex_index, vertex in enumerate(vertices):
+            vertex_path = f'{mesh_path}.vertices[{vertex_index}]'
+            summary['vertices'] += 1
+            if not isinstance(vertex, dict):
+                diagnostics.append(Diagnostic(
+                    'error', 'invalid_vertex', vertex_path,
+                    'Vertex entry must be an object.',
+                    'Provide a vertex object with a weights array.',
+                ))
+                continue
+            if 'position' in vertex and _vector3(vertex['position']) is None:
+                diagnostics.append(Diagnostic(
+                    'error', 'invalid_vertex_position', f'{vertex_path}.position',
+                    'Vertex position must contain three finite numeric coordinates.',
+                    'Provide [x, y, z] coordinates in consistent mesh units or omit the optional position.',
+                ))
+            influences = vertex.get('weights')
+            if not isinstance(influences, list):
+                diagnostics.append(Diagnostic(
+                    'warning', 'unbound_vertex', f'{vertex_path}.weights',
+                    'Vertex has no weights array and is not bound to any bone.',
+                    'Assign intentional skin influences; this may affect skinning, but no visual deformation was assessed.',
+                ))
+                summary['unbound_vertices'] += 1
+                continue
+            if not influences:
+                diagnostics.append(Diagnostic(
+                    'warning', 'unbound_vertex', f'{vertex_path}.weights',
+                    'Vertex has an empty weights array and is not bound to any bone.',
+                    'Assign intentional skin influences; this may affect skinning, but no visual deformation was assessed.',
+                ))
+                summary['unbound_vertices'] += 1
+                continue
+
+            seen_influences: set[str] = set()
+            values: list[float] = []
+            invalid_influence = False
+            for influence_index, influence in enumerate(influences):
+                influence_path = f'{vertex_path}.weights[{influence_index}]'
+                if not isinstance(influence, dict):
+                    diagnostics.append(Diagnostic(
+                        'error', 'invalid_weight_influence', influence_path,
+                        'Weight influence must be an object with bone and weight fields.',
+                        'Use {"bone": "<rig bone name>", "weight": <finite non-negative number>}.',
+                    ))
+                    invalid_influence = True
+                    continue
+                bone_name, weight = influence.get('bone'), influence.get('weight')
+                if not name_ok(bone_name):
+                    diagnostics.append(Diagnostic(
+                        'error', 'invalid_weight_bone', f'{influence_path}.bone',
+                        'Weight influence must name a rig bone.',
+                        'Provide the exact name of an existing rig bone.',
+                    ))
+                    invalid_influence = True
+                else:
+                    if bone_name in seen_influences:
+                        diagnostics.append(Diagnostic(
+                            'error', 'duplicate_vertex_influence', f'{influence_path}.bone',
+                            f'Vertex has more than one influence for bone {bone_name!r}.',
+                            'Combine the values into one influence for this bone.',
+                        ))
+                        invalid_influence = True
+                    seen_influences.add(bone_name)
+                    used_bones.add(bone_name)
+                    if bone_name not in rig_bones:
+                        diagnostics.append(Diagnostic(
+                            'error', 'missing_weight_bone', f'{influence_path}.bone',
+                            f'Weight references bone {bone_name!r}, which is absent from the rig.',
+                            'Correct the influence or add the intended bone to the rig.',
+                        ))
+                        invalid_influence = True
+                    if bone_name not in bound_bones:
+                        diagnostics.append(Diagnostic(
+                            'error', 'weight_bone_not_bound', f'{influence_path}.bone',
+                            f'Bone {bone_name!r} has a vertex weight but is not listed in the mesh bindings.',
+                            'Add the existing rig bone to meshes[].bones or remove the unintended influence.',
+                        ))
+                        invalid_influence = True
+                if not finite_number(weight) or weight < 0:
+                    diagnostics.append(Diagnostic(
+                        'error', 'invalid_vertex_weight', f'{influence_path}.weight',
+                        'Vertex weight must be a finite, non-negative number.',
+                        'Replace invalid values with intentional finite non-negative weights.',
+                    ))
+                    invalid_influence = True
+                else:
+                    values.append(weight)
+                summary['weight_influences'] += 1
+
+            if invalid_influence:
+                continue
+            total_weight = sum(values)
+            if not math.isfinite(total_weight):
+                diagnostics.append(Diagnostic(
+                    'error', 'invalid_weight_sum', f'{vertex_path}.weights',
+                    'The sum of vertex weights is not finite.',
+                    'Use finite weights whose sum can be represented as a finite number.',
+                ))
+                continue
+            if total_weight <= 0:
+                diagnostics.append(Diagnostic(
+                    'warning', 'unbound_vertex', f'{vertex_path}.weights',
+                    'Vertex influences sum to zero, so the vertex has no effective bone binding.',
+                    'Assign positive intentional weights; no visual deformation was assessed.',
+                ))
+                summary['unbound_vertices'] += 1
+                continue
+            summary['skinned_vertices'] += 1
+            if abs(total_weight - 1.0) > weight_tolerance:
+                diagnostics.append(Diagnostic(
+                    'warning', 'unnormalized_vertex_weights', f'{vertex_path}.weights',
+                    f'Vertex weights sum to {total_weight:.6g}, outside the normalization tolerance '
+                    f'{weight_tolerance:.6g}.',
+                    'Review normalization for the target pipeline; weights were not modified and no visual defect was confirmed.',
+                ))
+
+        if isinstance(mesh_bones, list):
+            for binding_index, bone_name in enumerate(mesh_bones):
+                if name_ok(bone_name) and bone_name in rig_bones and bone_name not in used_bones:
+                    diagnostics.append(Diagnostic(
+                        'info', 'unused_mesh_binding', f'{mesh_path}.bones[{binding_index}]',
+                        f'Bound bone {bone_name!r} is not referenced by any listed vertex weight.',
+                        'Confirm that the unused binding is intentional for the mesh.',
+                    ))
+    return diagnostics, summary
+
+
 def _validate_analysis_options(
         min_parent_child_ratio: float, max_parent_child_ratio: float,
         max_depth: int, symmetry_tolerance: float,
@@ -519,7 +757,8 @@ def _validate_analysis_options(
         min_key_interval_seconds: float = 0.0001,
         max_key_interval_seconds: float = 1.0,
         loop_angle_tolerance_degrees: float = 1.0,
-        loop_position_tolerance: float = 0.001) -> None:
+        loop_position_tolerance: float = 0.001,
+        weight_tolerance: float = 0.001) -> None:
     if (not finite_number(min_parent_child_ratio) or min_parent_child_ratio <= 0
             or not finite_number(max_parent_child_ratio)
             or max_parent_child_ratio <= min_parent_child_ratio):
@@ -547,6 +786,8 @@ def _validate_analysis_options(
     if (not finite_number(loop_angle_tolerance_degrees) or loop_angle_tolerance_degrees < 0
             or not finite_number(loop_position_tolerance) or loop_position_tolerance < 0):
         raise ValueError('loop tolerances must be finite and non-negative')
+    if not finite_number(weight_tolerance) or weight_tolerance < 0:
+        raise ValueError('weight tolerance must be finite and non-negative')
 
 
 def analyze(
@@ -559,7 +800,8 @@ def analyze(
         min_key_interval_seconds: float = 0.0001,
         max_key_interval_seconds: float = 1.0,
         loop_angle_tolerance_degrees: float = 1.0,
-        loop_position_tolerance: float = 0.001) -> AnalysisResult:
+        loop_position_tolerance: float = 0.001,
+        weight_tolerance: float = 0.001) -> AnalysisResult:
     """Analyze v1 rig structure and available optional bone metadata without mutation."""
     _validate_analysis_options(
         min_parent_child_ratio, max_parent_child_ratio, max_depth,
@@ -567,7 +809,7 @@ def analyze(
         max_angular_step_degrees, max_angular_speed_degrees_per_second,
         max_coordinate_step, jump_ratio, min_key_interval_seconds,
         max_key_interval_seconds, loop_angle_tolerance_degrees,
-        loop_position_tolerance,
+        loop_position_tolerance, weight_tolerance,
     )
 
     diagnostics: list[Diagnostic] = []
@@ -586,6 +828,8 @@ def analyze(
         loop_angle_tolerance_degrees=loop_angle_tolerance_degrees,
         loop_position_tolerance=loop_position_tolerance,
     ))
+    mesh_diagnostics, mesh_summary = analyze_meshes(data, weight_tolerance=weight_tolerance)
+    diagnostics.extend(mesh_diagnostics)
 
     clips_data = data.get('clips', []) if isinstance(data, dict) else []
     clips_count = len(clips_data) if isinstance(clips_data, list) else 0
@@ -609,6 +853,7 @@ def analyze(
             'rotation_limits': 0, 'symmetry_pairs': 0,
             'clips': clips_count, 'animation_tracks': animation_tracks,
             'keyframes': animation_keys,
+            **mesh_summary,
         })
 
     by_name: dict[str, dict] = {}
@@ -844,6 +1089,7 @@ def analyze(
         'clips': clips_count,
         'animation_tracks': animation_tracks,
         'keyframes': animation_keys,
+        **mesh_summary,
     }
     return AnalysisResult(diagnostics, summary)
 
@@ -1242,6 +1488,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--max-key-interval-seconds', type=float, default=1.0)
     parser.add_argument('--loop-angle-tolerance-degrees', type=float, default=1.0)
     parser.add_argument('--loop-position-tolerance', type=float, default=0.001)
+    parser.add_argument('--weight-tolerance', type=float, default=0.001)
     args = parser.parse_args(argv)
     if args.dry_run and not args.fix:
         parser.error('--dry-run requires --fix')
@@ -1256,6 +1503,7 @@ def main(argv: list[str] | None = None) -> int:
                 args.max_coordinate_step, args.jump_ratio,
                 args.min_key_interval_seconds, args.max_key_interval_seconds,
                 args.loop_angle_tolerance_degrees, args.loop_position_tolerance,
+                args.weight_tolerance,
             )
         except ValueError as exc:
             parser.error(str(exc))
@@ -1273,7 +1521,9 @@ def main(argv: list[str] | None = None) -> int:
                  'max_children': 0, 'proportion_pairs_analyzed': 0,
                  'proportion_pairs_skipped_zero_parent': 0,
                  'rotation_limits': 0, 'symmetry_pairs': 0,
-                 'clips': 0, 'animation_tracks': 0, 'keyframes': 0},
+                 'clips': 0, 'animation_tracks': 0, 'keyframes': 0,
+                 'meshes': 0, 'vertices': 0, 'skinned_vertices': 0,
+                 'unbound_vertices': 0, 'weight_influences': 0},
             )
             _print_analysis(result, as_json=args.json)
             return 2
@@ -1293,6 +1543,7 @@ def main(argv: list[str] | None = None) -> int:
                 max_key_interval_seconds=args.max_key_interval_seconds,
                 loop_angle_tolerance_degrees=args.loop_angle_tolerance_degrees,
                 loop_position_tolerance=args.loop_position_tolerance,
+                weight_tolerance=args.weight_tolerance,
             )
             _print_analysis(result, as_json=args.json)
             return 1 if any(item.severity == 'error' for item in result.diagnostics) else 0

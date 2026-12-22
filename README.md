@@ -1,6 +1,6 @@
 # NEOSADA Rig Tools
 
-**Version 0.3.0 Stages 1-2** - independent rig and animation data validator, analyzer, and conservative repair tool.
+**Version 0.3.0 Stages 1-3** - independent rig, animation, and optional mesh/skin-weight data validator, analyzer, and conservative repair tool.
 
 A small command-line utility for checking skeletal hierarchies and rotation keyframes before import into an animation pipeline. It uses only the Python standard library and does not include or use source code, assets, or runtime components from NEOSADA ENGINE or any third-party proprietary product.
 
@@ -13,6 +13,7 @@ python rig_tools.py example.json
 python rig_tools.py example.json --json
 python rig_tools.py example.json --analyze
 python rig_tools.py example.json --analyze --json
+python rig_tools.py rig-with-meshes.json --analyze --weight-tolerance 0.005
 python rig_tools.py rig.json --fix --dry-run
 python rig_tools.py rig.json --fix --dry-run --json
 python rig_tools.py rig.json --fix
@@ -90,6 +91,39 @@ The v1 `rotation` key remains a scalar in degrees. An optional keyframe field `p
 
 Defaults are `120` degrees per angular step, `720` degrees/second, `0.0001` seconds minimum interval, `1` second maximum interval, `10` for relative jump ratio, `1` degree loop-angle tolerance, and `0.001` coordinate-unit loop-position tolerance. `--max-coordinate-step` has no absolute default because coordinate units are user-defined. Threshold findings are warnings, not automatic fixes; joint-limit violations are the existing validator's errors and are not duplicated by this analysis.
 
+## Mesh and skin-weight diagnostics
+
+Mesh data is an optional read-only extension. Existing JSON v1 files without a `meshes` field remain valid and receive an informational message that mesh analysis was unavailable. The base validator continues to ignore this extension.
+
+```json
+{
+  "version": 1,
+  "bones": [
+    {"name": "root", "parent": null, "length": 1.0}
+  ],
+  "meshes": [{
+    "name": "body",
+    "bones": ["root"],
+    "vertices": [
+      {
+        "position": [0.0, 0.0, 0.0],
+        "weights": [{"bone": "root", "weight": 1.0}]
+      }
+    ]
+  }]
+}
+```
+
+Each optional mesh has a unique `name`, a `bones` array of rig bone names bound to it, and a `vertices` array. A vertex may include a finite three-number `position` and a `weights` array of `{ "bone": "<rig bone name>", "weight": <finite non-negative number> }` influences. Positions are not needed for weight diagnostics. Weights are expected to sum to `1` within the configurable absolute `--weight-tolerance` (default `0.001`); the analyzer never normalizes or changes them.
+
+Diagnostics cover malformed or duplicate bindings/influences, references to missing or unbound bones, vertices without effective weights, unused mesh bindings, and weight sums outside tolerance. For example:
+
+```sh
+python rig_tools.py character.json --analyze --json --weight-tolerance 0.01
+```
+
+Unbound vertices and normalization findings are warnings, while malformed data and missing references are errors. These checks reason only about supplied binding and weight records: they do not inspect render geometry, execute skinning, or confirm an actual visual deformation defect. `--fix` does not modify mesh data.
+
 ## Automatic repair mode
 
 `--fix` makes only deterministic repairs and writes a document only when every remaining validation check passes. A valid document is never rewritten. `--dry-run` previews repairs without creating a backup or writing to the input file.
@@ -115,7 +149,7 @@ A top-level JSON object contains `version: 1`, a non-empty `bones` array, and an
 
 ## Limitations
 
-This is a data validator, structural analyzer, and conservative repair tool, not a renderer, IK solver or complete animation editor. Ratio and symmetry diagnostics are configurable heuristics; they do not impose a canonical anatomy and cannot determine design intent. Position symmetry assumes the selected axis and coordinate origin represent a mirror plane. The tool has no mesh or skin-weight data and does not claim that a mesh is deformed or will deform. It validates sampled rotation keys, not motion between keys or collisions. It does not import NEOSADA ENGINE proprietary rig formats directly. No Windows GUI or executable is supplied.
+This is a data validator, structural analyzer, and conservative repair tool, not a renderer, IK solver or complete animation editor. Ratio and symmetry diagnostics are configurable heuristics; they do not impose a canonical anatomy and cannot determine design intent. Position symmetry assumes the selected axis and coordinate origin represent a mirror plane. Mesh diagnostics analyze only optional binding, vertex-position, and weight metadata; they do not perform skinning or confirm visual deformation. It validates sampled animation keys, not motion between keys or collisions. It does not import NEOSADA ENGINE proprietary rig formats directly. No Windows GUI or executable is supplied.
 
 ## MIT License
 
