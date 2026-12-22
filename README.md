@@ -1,6 +1,6 @@
 # NEOSADA Rig Tools
 
-**Version 0.4.0 Stage 5** - independent rig validator, analyzer, conservative repair tool, and data-level animation retargeter.
+**Version 0.5.0 Stage 6** - independent rig validator, analyzer, conservative repair tool, data-level animation retargeter, and NEOSADA R7 JSON format adapter.
 
 A small command-line utility for checking skeletal hierarchies and rotation keyframes before import into an animation pipeline. It uses only the Python standard library and does not include or use source code, assets, or runtime components from NEOSADA ENGINE or any third-party proprietary product.
 
@@ -16,6 +16,8 @@ python rig_tools.py example.json --analyze --json
 python rig_tools.py rig-with-meshes.json --analyze --weight-tolerance 0.005
 python rig_tools.py source-rig.json --analyze --compare target-rig.json
 python rig_tools.py source-rig.json --retarget target-rig.json --json
+python rig_tools.py engine-r7.json --r7-import --output rig-v1.json --json
+python rig_tools.py rig-v1.json --r7-export --output engine-r7.json --json
 python rig_tools.py rig.json --fix --dry-run
 python rig_tools.py rig.json --fix --dry-run --json
 python rig_tools.py rig.json --fix
@@ -179,6 +181,48 @@ The Python API is `retarget_animation(source, target, bone_mapping=None, *, axis
 
 **Retargeting limits:** this implementation does not evaluate world transforms, quaternions, multi-axis rotations, IK, bind poses, interpolation between samples, root-motion semantics, or arbitrary coordinate-basis rotations. Local position adaptation assumes aligned coordinate components and a compatible one-to-one hierarchy. It is not a general-purpose animation engine and does not guarantee visually equivalent motion.
 
+## NEOSADA ENGINE R7 JSON adapter (Stage 6)
+
+The adapter translates the supported structural subset between format v1 and synthetic/documented NEOSADA ENGINE R7 CLEAN JSON. It is a data-format boundary for future C++ integration, **not** an engine runtime or completed engine integration. It uses no proprietary engine source or game assets.
+
+The Python API includes `import_r7_rig(r7_rig)`, `import_r7_document(r7_rig, r7_animations=None)`, `export_r7_rig(v1_rig)`, `export_r7_document(v1_document)`, `diagnose_r7_compatibility(r7_rig, r7_animations=None)`, `diagnose_r7_transfer(source_r7_rig, target_r7_rig, source_r7_animations, bone_mapping=None)`, and `retarget_r7_document(...)`. Conversion and retargeting return an `R7AdapterResult`; `.data` is `None` if a blocking error prevents a safe result. Transfer diagnostics return an `R7CompatibilityResult` with `.compatible`, diagnostics, and a summary; they do not produce an export. `write_r7_document(path, result)` creates a new file and refuses to replace an existing destination.
+
+The CLI accepts either an R7 rig object or an envelope with a rig and animations:
+
+```json
+{
+  "rig": {
+    "bones": {
+      "root": {"parent": null, "pivot": [0, 0], "length": 0, "restAngle": 0}
+    },
+    "meshes": [],
+    "drawables": [],
+    "slots": [],
+    "overlays": [],
+    "physics": {}
+  },
+  "animations": [{
+    "name": "idle",
+    "duration": 1,
+    "loop": true,
+    "bones": {"root": [{"time": 0, "angle": 0}, {"time": 1, "angle": 0}]}
+  }]
+}
+```
+
+```sh
+python rig_tools.py engine-r7.json --r7-import --output rig-v1.json --json
+python rig_tools.py rig-v1.json --r7-export --output engine-r7-roundtrip.json --json
+```
+
+The supported mapping is an R7 `bones` object keyed by bone name, with `parent`, finite non-negative `length`, optional finite scalar `restAngle`, and optional ordered finite `[min, max]` `limits`. Parent, length and limits map to the corresponding format-v1 fields. R7 rotation samples are already rest-relative deltas; imported bones with restAngle use zero rest_rotation and preserve the original reference orientation in adapter metadata for export. This prevents double application of rest offsets. R7 animations use `duration`, optional `loop`, and a `bones` object mapping bone names to key arrays or `{ "keys": [...] }` tracks; keys use finite `time` and scalar `angle` (input `rotation` is also accepted), or native R7 `[time, angle]` pairs. Imported key shapes are preserved on export. Clips without names get a deterministic internal name and a diagnostic; unchanged generated names are omitted when exporting to R7. Input keys containing both `angle` and `rotation` are rejected as ambiguous.
+
+`pivot`, `meshes`, `drawables`, `slots`, `overlays`, `physics`, `root_x`, `root_y`, `foot_lock_phases`, and other unrecognized fields are preserved as opaque JSON data where possible. The adapter does not infer pivot units/dimensionality, execute engine semantics, validate opaque payload internals, or retarget root-motion/foot-lock channels; preservation is not a claim that those channels are compatible. Retargeting checks the underlying v1 skeleton mapping and supported scalar channels, and reports preserved-but-not-retargeted channels. Import/export round-trips the documented JSON structures without mutating input objects or files.
+
+Native pair samples outside joint limits can be imported and exported unchanged with explicit warnings: R7 clamps sampled deltas at runtime. Ordinary v1 validation remains strict, and retargeting is blocked for these invalid source samples. Editing a preserved out-of-range key or changing its bone removes the conversion exception. This does not simulate interpolation or runtime clamping, and does not certify visual quality.
+
+The adapter is intended for JSON handoff to a future C++ integration. It does not expose a C++ binding, load engine runtime types, or guarantee compatibility with undocumented R7 variants. The format details above are explicit adapter assumptions; unsupported or malformed structures produce diagnostics rather than being silently normalized.
+
 ## Automatic repair mode
 
 `--fix` makes only deterministic repairs and writes a document only when every remaining validation check passes. A valid document is never rewritten. `--dry-run` previews repairs without creating a backup or writing to the input file.
@@ -204,7 +248,7 @@ A top-level JSON object contains `version: 1`, a non-empty `bones` array, and an
 
 ## Limitations
 
-This is a data validator, structural analyzer, compatibility checker, and conservative repair tool, not a renderer, IK solver or complete animation editor. Ratio and symmetry diagnostics are configurable heuristics; they do not impose a canonical anatomy and cannot determine design intent. Position symmetry assumes the selected axis and coordinate origin represent a mirror plane. Mesh diagnostics analyze only optional binding, vertex-position, and weight metadata; they do not perform skinning or confirm visual deformation. Rig comparison uses explicit or exact-name bone mapping and sampled rotation values; it does not retarget transforms or prove equivalent motion. It validates sampled animation keys, not motion between keys or collisions. It does not import NEOSADA ENGINE proprietary rig formats directly. No Windows GUI or executable is supplied.
+This is a data validator, structural analyzer, compatibility checker, conservative repair tool, and limited JSON format adapter, not a renderer, IK solver or complete animation editor. Ratio and symmetry diagnostics are configurable heuristics; they do not impose a canonical anatomy and cannot determine design intent. Position symmetry assumes the selected axis and coordinate origin represent a mirror plane. Mesh diagnostics analyze only optional binding, vertex-position, and weight metadata; they do not perform skinning or confirm visual deformation. Rig comparison uses explicit or exact-name bone mapping and sampled rotation values; it does not retarget transforms or prove equivalent motion. It validates sampled animation keys, not motion between keys or collisions. The R7 adapter handles only its documented JSON subset and does not constitute engine integration. No Windows GUI or executable is supplied.
 
 ## MIT License
 
