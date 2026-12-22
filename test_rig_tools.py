@@ -361,6 +361,29 @@ class RigTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), concurrent)
             self.assertEqual(path.with_name(path.name + '.bak').read_bytes(), original)
 
+    def test_cli_does_not_overwrite_change_during_fix_analysis(self):
+        from rig_tools import main
+        from rig_tools import FixResult
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'rig.json'
+            self.data['bones'][1]['rotation_limits'] = [90, -90]
+            original = json.dumps(self.data).encode()
+            path.write_bytes(original)
+            concurrent = b'{"external":"change-during-analysis"}'
+
+            def change_during_analysis(data):
+                path.write_bytes(concurrent)
+                fixed = json.loads(json.dumps(data))
+                fixed['bones'][1]['rotation_limits'] = [-90, 90]
+                return FixResult(fixed, [], [], True)
+
+            with mock.patch('rig_tools.fix_data', side_effect=change_during_analysis):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(main([str(path), '--fix']), 2)
+            self.assertEqual(path.read_bytes(), concurrent)
+            self.assertEqual(list(Path(folder).glob('*.bak*')), [])
+
     def test_cli_restores_original_after_failed_final_validation(self):
         from rig_tools import main
 
