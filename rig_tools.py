@@ -2423,6 +2423,7 @@ def diagnose_r7_transfer(
         'source_clips': source_result.summary.get('clips', 0),
     }
     if source_result.data is None or target_result.data is None:
+        summary['compatible'] = False
         return R7CompatibilityResult(False, diagnostics, summary)
     comparison = compare_rigs(
         source_result.data, target_result.data, bone_mapping,
