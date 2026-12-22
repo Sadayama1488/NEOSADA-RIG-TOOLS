@@ -72,7 +72,7 @@ class R7AdapterTests(unittest.TestCase):
         self.assertEqual(imported.data['version'], 1)
         self.assertEqual(imported.data['bones'][1]['name'], 'arm')
         self.assertEqual(imported.data['bones'][1]['length'], 2)
-        self.assertEqual(imported.data['bones'][1]['rest_rotation'], 10)
+        self.assertEqual(imported.data['bones'][1]['rest_rotation'], 0)
         self.assertEqual(imported.data['bones'][1]['rotation_limits'], [-90, 90])
         self.assertEqual(imported.data['bones'][1]['pivot'], [2, 1])
         self.assertEqual(imported.data['physics'], source['physics'])
@@ -98,6 +98,48 @@ class R7AdapterTests(unittest.TestCase):
         self.assertEqual(exported.data, original)
         self.assertTrue(any(item.code == 'r7_animation_field_preserved'
                             for item in imported.diagnostics))
+
+    def test_pair_keys_roundtrip_and_mixed_shapes(self):
+        animation = self.r7_animation()
+        animation['bones']['root'] = [[0, 0], [1, 5]]
+        animation['bones']['arm']['keys'][0] = {'time': 0, 'rotation': 10}
+        result = import_r7_document(self.r7_rig(), animation)
+        self.assertIsNotNone(result.data)
+        self.assertEqual(export_r7_document(result.data).data['animations'][0], animation)
+
+    def test_native_limit_violations_roundtrip_but_block_transfer(self):
+        rig = self.r7_rig()
+        animation = {'duration': 1, 'bones': {'arm': [[0, 100], [1, 20]]}}
+        result = import_r7_document(rig, animation)
+        self.assertIsNotNone(result.data)
+        self.assertEqual(sum(d.code == 'r7_native_key_outside_limits' for d in result.diagnostics), 1)
+        self.assertEqual(len(validate(result.data)), 1)
+        exported = export_r7_document(result.data)
+        self.assertEqual(exported.data, {'rig': rig, 'animations': [animation]})
+        self.assertFalse(diagnose_r7_transfer(rig, rig, animation).compatible)
+        self.assertIsNone(retarget_r7_document(rig, rig, animation).data)
+        result.data['clips'][0]['tracks'][0]['keys'][0]['rotation'] = 101
+        self.assertIsNone(export_r7_document(result.data).data)
+
+    def test_native_delta_transfer_does_not_apply_rest_angle_twice(self):
+        source = self.r7_rig()
+        target = self.r7_rig()
+        target['bones']['arm']['restAngle'] = 80
+        animation = {'duration': 1, 'bones': {'arm': [[0, 0], [1, 20]]}}
+        result = retarget_r7_document(source, target, animation)
+        self.assertIsNotNone(result.data)
+        self.assertEqual(result.data['animations'][0], animation)
+        self.assertEqual(result.data['rig'], target)
+
+    def test_native_limit_warning_does_not_allow_bad_timing(self):
+        animation = {'duration': 1, 'bones': {'arm': [[0, 100], [2, 0]]}}
+        self.assertIsNone(import_r7_document(self.r7_rig(), animation).data)
+
+    def test_invalid_pair_keys_rejected(self):
+        for key in ([0], [0, 1, 2], [0, True], [0, 'bad']):
+            animation = self.r7_animation()
+            animation['bones']['root'] = [key]
+            self.assertIsNone(import_r7_document(self.r7_rig(), animation).data)
 
     def test_r7_animation_without_a_name_gets_a_reported_deterministic_name(self):
         animation = self.r7_animation()
@@ -152,7 +194,7 @@ class R7AdapterTests(unittest.TestCase):
         self.assertIsNotNone(result.data)
         self.assertEqual(result.data['rig']['bones']['hand']['physics'], {'preserved': True})
         transferred = result.data['animations'][0]
-        self.assertEqual(transferred['bones']['hand']['keys'][1]['angle'], 5)
+        self.assertEqual(transferred['bones']['hand']['keys'][1]['angle'], 20)
         self.assertEqual(transferred['root_x'], source_animation['root_x'])
         self.assertTrue(any(item.code == 'r7_channel_preserved_not_retargeted'
                             for item in result.diagnostics))

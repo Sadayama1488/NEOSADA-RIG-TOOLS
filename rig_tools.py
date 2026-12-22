@@ -1719,6 +1719,33 @@ def retarget_animation(
 
 
 _R7_ADAPTER_KEY = '_r7_adapter'
+
+
+def _r7_preserved_limit_issue(document: dict, issue: Issue) -> bool:
+    """Allow lossless handoff of unchanged native R7 samples, not new violations."""
+    match = re.fullmatch(r'clips\[(\d+)\]\.tracks\[(\d+)\]\.keys\[(\d+)\]\.rotation', issue.path)
+    if not match or not issue.message.startswith('outside joint limits ['):
+        return False
+    try:
+        c, t, k = map(int, match.groups())
+        track = document['clips'][c]['tracks'][t]
+        key = track['keys'][k]
+        meta = key[_R7_ADAPTER_KEY]
+        return (meta.get('key_shape') == 'pair'
+                and meta.get('original_pair') == [key['time'], key['rotation']]
+                and meta.get('original_bone') == track['bone'])
+    except (KeyError, IndexError, TypeError, AttributeError):
+        return False
+
+
+def _r7_conversion_diagnostic(document: dict, issue: Issue, code: str) -> Diagnostic:
+    if _r7_preserved_limit_issue(document, issue):
+        return Diagnostic('warning', 'r7_native_key_outside_limits', issue.path,
+                          issue.message + '; original native key preserved (R7 clamps sampled deltas at runtime).',
+                          'Review the raw animation before retargeting; no key or joint limit was changed.')
+    return Diagnostic('error', code, issue.path, issue.message,
+                      'Correct the input before conversion.')
+
 _R7_PASSTHROUGH_FIELDS = ('meshes', 'drawables', 'slots', 'overlays', 'physics')
 
 
@@ -1806,7 +1833,8 @@ def import_r7_rig(r7_rig: Any) -> R7AdapterResult:
                     'Provide a finite restAngle or omit the optional field.',
                 )
             else:
-                bone['rest_rotation'] = copy.deepcopy(raw_bone['restAngle'])
+                # R7 keys already represent rest-relative deltas, not absolute angles.
+                bone['rest_rotation'] = 0
         if 'limits' in raw_bone:
             limits = raw_bone['limits']
             if not (isinstance(limits, list) and len(limits) == 2
@@ -1835,6 +1863,8 @@ def import_r7_rig(r7_rig: Any) -> R7AdapterResult:
             if key not in v1_bone_fields
         })
         bone[_R7_ADAPTER_KEY] = {'opaque_fields': opaque_fields}
+        if 'restAngle' in raw_bone:
+            bone[_R7_ADAPTER_KEY]['rest_angle'] = copy.deepcopy(raw_bone['restAngle'])
         summary['opaque_fields_preserved'] += len(opaque_fields)
         if 'pivot' in opaque_fields:
             report(
@@ -1928,7 +1958,13 @@ def export_r7_rig(v1_rig: Any) -> R7AdapterResult:
         r7_bone['parent'] = copy.deepcopy(bone['parent'])
         r7_bone['length'] = copy.deepcopy(bone['length'])
         if 'rest_rotation' in bone:
-            r7_bone['restAngle'] = copy.deepcopy(bone['rest_rotation'])
+            if isinstance(bone_metadata, dict) and 'rest_angle' in bone_metadata:
+                if bone['rest_rotation'] != 0:
+                    report('error', 'unsupported_r7_absolute_rest_rotation', f'bones.{name}.rest_rotation',
+                           'Native R7 rotations are rest-relative deltas.', 'Keep rest_rotation at zero; edit native rest-angle metadata explicitly.')
+                r7_bone['restAngle'] = copy.deepcopy(bone_metadata['rest_angle'])
+            else:
+                r7_bone['restAngle'] = copy.deepcopy(bone['rest_rotation'])
         else:
             r7_bone.pop('restAngle', None)
         if 'rotation_limits' in bone:
@@ -1946,6 +1982,8 @@ def export_r7_rig(v1_rig: Any) -> R7AdapterResult:
                 f'R7 {field} data is retained without interpreting engine-specific semantics.',
                 'Use the engine integration layer to interpret this preserved field.',
             )
+    if any(item.severity == 'error' for item in diagnostics):
+        return R7AdapterResult(None, diagnostics, summary)
     return R7AdapterResult(output, diagnostics, summary)
 
 
@@ -2077,10 +2115,13 @@ def import_r7_animation(
         })
         for key_index, raw_key in enumerate(raw_keys):
             key_path = f'{path}.keys[{key_index}]'
+            pair_key = isinstance(raw_key, list) and len(raw_key) == 2
+            if pair_key:
+                raw_key = {'time': raw_key[0], 'angle': raw_key[1]}
             if not isinstance(raw_key, dict):
                 report(
                     'error', 'invalid_r7_animation_key', key_path,
-                    'R7 keyframe must be an object.',
+                    'R7 keyframe must be an object or a two-element array.',
                     'Provide finite time and angle values in each key object.',
                 )
                 continue
@@ -2115,8 +2156,10 @@ def import_r7_animation(
             v1_key = {
                 'time': copy.deepcopy(time_value),
                 'rotation': copy.deepcopy(angle_value),
-                _R7_ADAPTER_KEY: {'source_fields': opaque_key_fields},
+                _R7_ADAPTER_KEY: {'source_fields': opaque_key_fields, 'key_shape': 'pair' if pair_key else angle_key},
             }
+            if pair_key:
+                v1_key[_R7_ADAPTER_KEY].update(original_pair=[time_value, angle_value], original_bone=bone_name)
             v1_key.update({
                 key: copy.deepcopy(value)
                 for key, value in opaque_key_fields.items()
@@ -2133,6 +2176,8 @@ def import_r7_animation(
         'format': 'NEOSADA_R7_CLEAN_JSON',
         'source_fields': opaque_animation_fields,
     }
+    if 'name' not in r7_animation:
+        adapter_info['generated_name'] = animation_name
     clip[_R7_ADAPTER_KEY] = adapter_info
     check_document = {
         'version': 1,
@@ -2140,10 +2185,7 @@ def import_r7_animation(
         'clips': [clip],
     }
     for issue in validate(check_document):
-        report(
-            'error', 'invalid_imported_v1_animation', issue.path,
-            issue.message, 'Correct the R7 animation so it satisfies format-v1 clip requirements.',
-        )
+        diagnostics.append(_r7_conversion_diagnostic(check_document, issue, 'invalid_imported_v1_animation'))
     for field in ('root_x', 'root_y', 'foot_lock_phases'):
         if field in opaque_animation_fields:
             report(
@@ -2197,7 +2239,8 @@ def export_r7_animation(v1_clip: Any) -> R7AdapterResult:
     for key, value in v1_clip.items():
         if key not in mapped_clip_fields:
             output[key] = copy.deepcopy(value)
-    output['name'] = v1_clip['name']
+    if not isinstance(metadata, dict) or metadata.get('generated_name') != v1_clip['name']:
+        output['name'] = v1_clip['name']
     output['duration'] = copy.deepcopy(v1_clip['duration'])
     output.pop('loop', None)
     if 'loop' in v1_clip and type(v1_clip['loop']) is bool:
@@ -2239,7 +2282,7 @@ def export_r7_animation(v1_clip: Any) -> R7AdapterResult:
                 r7_track[key] = copy.deepcopy(value)
         if 'bone' in r7_track:
             r7_track['bone'] = bone_name
-        r7_keys: list[dict[str, Any]] = []
+        r7_keys: list[Any] = []
         for key_index, key in enumerate(track['keys']):
             key_path = f'{path}.keys[{key_index}]'
             if (not isinstance(key, dict) or not finite_number(key.get('time'))
@@ -2268,8 +2311,15 @@ def export_r7_animation(v1_clip: Any) -> R7AdapterResult:
                     r7_key[field] = copy.deepcopy(value)
             r7_key['time'] = copy.deepcopy(key['time'])
             r7_key.pop('rotation', None)
-            r7_key['angle'] = copy.deepcopy(key['rotation'])
-            r7_keys.append(r7_key)
+            key_shape = key_metadata.get('key_shape') if isinstance(key_metadata, dict) else None
+            r7_key['rotation' if key_shape == 'rotation' else 'angle'] = copy.deepcopy(key['rotation'])
+            if key_shape == 'pair':
+                if set(r7_key) != {'time', 'angle'}:
+                    report('error', 'unsupported_r7_pair_fields', key_path, 'Pair key cannot preserve extra fields.', 'Use an object key or remove unsupported fields explicitly.')
+                    continue
+                r7_keys.append([r7_key['time'], r7_key['angle']])
+            else:
+                r7_keys.append(r7_key)
             summary['keys'] += 1
 
         shape = track_metadata.get('track_shape') if isinstance(track_metadata, dict) else None
@@ -2347,10 +2397,9 @@ def import_r7_document(
     converted = copy.deepcopy(rig_result.data)
     converted['clips'] = converted_clips
     for issue in validate(converted):
-        diagnostics.append(Diagnostic(
-            'error', 'invalid_imported_r7_document', issue.path,
-            issue.message, 'Correct the R7 inputs so the imported document is valid JSON v1.',
-        ))
+        # Clip validation already reported native limit warnings during import.
+        if not _r7_preserved_limit_issue(converted, issue):
+            diagnostics.append(_r7_conversion_diagnostic(converted, issue, 'invalid_imported_r7_document'))
     if any(item.severity == 'error' for item in diagnostics):
         return R7AdapterResult(None, diagnostics, summary)
     return R7AdapterResult(converted, diagnostics, summary)
@@ -2366,16 +2415,14 @@ def export_r7_document(v1_document: Any) -> R7AdapterResult:
                        'Provide a valid v1 rig document.'),
         ], {'bones': 0, 'clips': 0, 'tracks': 0, 'keys': 0})
     for issue in validate(v1_document):
-        diagnostics.append(Diagnostic(
-            'error', 'invalid_v1_document', issue.path,
-            issue.message, 'Correct the v1 document before exporting it to R7.',
-        ))
+        diagnostics.append(_r7_conversion_diagnostic(v1_document, issue, 'invalid_v1_document'))
     if any(item.severity == 'error' for item in diagnostics):
         return R7AdapterResult(None, diagnostics, {
             'bones': 0, 'clips': 0, 'tracks': 0, 'keys': 0,
         })
 
-    rig_result = export_r7_rig(v1_document)
+    # Full document was checked above; the rig exporter only needs the rig.
+    rig_result = export_r7_rig({k: v for k, v in v1_document.items() if k != 'clips'})
     diagnostics.extend(rig_result.diagnostics)
     animations: list[dict[str, Any]] = []
     summary = {
