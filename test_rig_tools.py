@@ -682,7 +682,7 @@ class RigTests(unittest.TestCase):
             self.assertIn('ANALYSIS:', run.stdout)
             self.assertIn('ERRORS (0)', run.stdout)
             self.assertIn('WARNINGS (0)', run.stdout)
-            self.assertIn('INFO (2)', run.stdout)
+            self.assertIn('INFO (3)', run.stdout)
 
     def test_cli_analyze_malformed_input_uses_analysis_report(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -713,6 +713,130 @@ class RigTests(unittest.TestCase):
             )
             self.assertEqual(bad_ratio.returncode, 2)
             self.assertEqual(both_modes.returncode, 2)
+
+    def test_analysis_detects_angular_steps_and_speed(self):
+        clip = self.data['clips'][0]
+        clip['tracks'][0]['keys'][1]['rotation'] = 150
+        clip['tracks'][0]['keys'][1]['time'] = 0.1
+        result = analyze(self.data)
+        codes = [item.code for item in result.diagnostics]
+        self.assertIn('angular_step', codes)
+        self.assertIn('angular_speed', codes)
+
+    def test_analysis_detects_coordinate_steps_and_relative_outliers(self):
+        track = self.data['clips'][0]['tracks'][0]
+        track['keys'] = [
+            {'time': 0, 'rotation': 0, 'position': [0, 0, 0]},
+            {'time': 0.2, 'rotation': 1, 'position': [1, 0, 0]},
+            {'time': 0.4, 'rotation': 2, 'position': [2, 0, 0]},
+            {'time': 0.6, 'rotation': 3, 'position': [3, 0, 0]},
+            {'time': 0.8, 'rotation': 200, 'position': [30, 0, 0]},
+        ]
+        result = analyze(self.data, max_coordinate_step=20)
+        codes = {item.code for item in result.diagnostics}
+        self.assertIn('coordinate_step', codes)
+        self.assertIn('coordinate_step_outlier', codes)
+        self.assertIn('angular_step_outlier', codes)
+        self.assertTrue(any(item.severity == 'warning' for item in result.diagnostics))
+
+    def test_analysis_time_interval_thresholds_are_configurable(self):
+        clip = self.data['clips'][0]
+        clip['duration'] = 3
+        clip['tracks'][0]['keys'] = [
+            {'time': 0, 'rotation': 0},
+            {'time': 0.00001, 'rotation': 0},
+            {'time': 2, 'rotation': 0},
+        ]
+        result = analyze(self.data)
+        codes = {item.code for item in result.diagnostics}
+        self.assertIn('short_key_interval', codes)
+        self.assertIn('long_key_interval', codes)
+        relaxed = analyze(
+            self.data, min_key_interval_seconds=0,
+            max_key_interval_seconds=3,
+        )
+        self.assertFalse(any(item.code in {'short_key_interval', 'long_key_interval'}
+                             for item in relaxed.diagnostics))
+
+    def test_analysis_reports_track_duration_coverage(self):
+        clip = self.data['clips'][0]
+        clip['tracks'][0]['keys'] = [
+            {'time': 0.2, 'rotation': 0},
+            {'time': 0.8, 'rotation': 0},
+        ]
+        result = analyze(self.data)
+        coverage = next(item for item in result.diagnostics if item.code == 'track_duration_coverage')
+        self.assertEqual(coverage.severity, 'info')
+        self.assertIn('1s clip', coverage.reason)
+
+    def test_analysis_uses_existing_joint_limit_validation_once(self):
+        self.data['clips'][0]['tracks'][0]['keys'][1]['rotation'] = 91
+        result = analyze(self.data)
+        matching = [item for item in result.diagnostics
+                    if item.path == 'clips[0].tracks[0].keys[1].rotation']
+        self.assertEqual(len(matching), 1)
+        self.assertEqual(matching[0].code, 'validation_error')
+        self.assertIn('Adjust the key rotation', matching[0].recommendation)
+
+    def test_analysis_detects_loop_candidates_and_declared_loops(self):
+        result = analyze(self.data)
+        self.assertTrue(any(item.code == 'loop_candidate' for item in result.diagnostics))
+
+        self.data['clips'][0]['loop'] = True
+        closed = analyze(self.data)
+        self.assertTrue(any(item.code == 'loop_endpoints_match' for item in closed.diagnostics))
+
+    def test_analysis_warns_about_declared_loop_discontinuities(self):
+        clip = self.data['clips'][0]
+        clip['loop'] = True
+        clip['tracks'][0]['keys'][-1]['rotation'] = 80
+        clip['tracks'][0]['keys'][-1]['position'] = [1, 0, 0]
+        clip['tracks'][0]['keys'][0]['position'] = [0, 0, 0]
+        result = analyze(self.data)
+        codes = {item.code for item in result.diagnostics}
+        self.assertIn('loop_rotation_discontinuity', codes)
+        self.assertIn('loop_position_discontinuity', codes)
+
+    def test_analysis_loop_check_obeys_tolerances(self):
+        clip = self.data['clips'][0]
+        clip['loop'] = True
+        clip['tracks'][0]['keys'][-1]['rotation'] = 0.5
+        clip['tracks'][0]['keys'][0]['position'] = [0, 0, 0]
+        clip['tracks'][0]['keys'][-1]['position'] = [0.0005, 0, 0]
+        result = analyze(self.data)
+        self.assertFalse(any(item.code in {'loop_rotation_discontinuity', 'loop_position_discontinuity'}
+                             for item in result.diagnostics))
+
+    def test_analysis_rejects_malformed_animated_coordinates(self):
+        self.data['clips'][0]['tracks'][0]['keys'][1]['position'] = [0, float('inf'), 1]
+        result = analyze(self.data)
+        self.assertTrue(any(item.code == 'invalid_animation_position'
+                            and item.severity == 'error' for item in result.diagnostics))
+
+    def test_cli_analyze_is_read_only_for_animation_diagnostics(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'rig.json'
+            clip = self.data['clips'][0]
+            self.data['bones'][1]['rotation_limits'] = [-180, 180]
+            clip['tracks'][0]['keys'][1]['rotation'] = 150
+            original = json.dumps(self.data).encode()
+            path.write_bytes(original)
+            run = subprocess.run(
+                [sys.executable, str(HERE / 'rig_tools.py'), str(path), '--analyze', '--json'],
+                capture_output=True, text=True,
+            )
+            report = json.loads(run.stdout)
+            self.assertEqual(run.returncode, 0)
+            self.assertEqual(path.read_bytes(), original)
+            self.assertTrue(any(item['code'] == 'angular_step' for item in report['warnings']))
+
+    def test_analysis_validates_animation_thresholds(self):
+        with self.assertRaises(ValueError):
+            analyze(self.data, jump_ratio=1)
+        with self.assertRaises(ValueError):
+            analyze(self.data, max_key_interval_seconds=0)
+        with self.assertRaises(ValueError):
+            analyze(self.data, max_coordinate_step=float('inf'))
 
 
 if __name__ == '__main__':

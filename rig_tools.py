@@ -9,6 +9,7 @@ import math
 import os
 import re
 import stat
+import statistics
 import tempfile
 from collections import Counter
 from dataclasses import dataclass
@@ -237,6 +238,8 @@ def _validation_recommendation(issue: Issue) -> str:
         return 'Provide a finite, non-negative length in consistent units.'
     if issue.path.endswith('.rotation_limits'):
         return 'Provide two finite rotation limits with minimum less than or equal to maximum.'
+    if issue.path.endswith('.rotation') and 'outside joint limits' in issue.message:
+        return 'Adjust the key rotation or review its bone limits; the diagnostic does not change animation data.'
     if issue.path.endswith('.position'):
         return 'Provide three finite coordinates in [x, y, z] order.'
     if issue.path.startswith('clips'):
@@ -272,10 +275,251 @@ def _bone_position(bone: dict) -> tuple[float, float, float] | None:
     return position[0], position[1], position[2]
 
 
+def _vector3(value: Any) -> tuple[float, float, float] | None:
+    if not isinstance(value, list) or len(value) != 3:
+        return None
+    if not all(finite_number(component) for component in value):
+        return None
+    return value[0], value[1], value[2]
+
+
+def _coordinate_distance(first: tuple[float, float, float], second: tuple[float, float, float]) -> float:
+    return math.sqrt(sum((first[index] - second[index]) ** 2 for index in range(3)))
+
+
+def _loop_angle_distance(first: float, last: float) -> float:
+    return abs((first - last + 180.0) % 360.0 - 180.0)
+
+
+def analyze_animation(
+        data: Any, *, max_angular_step_degrees: float = 120.0,
+        max_angular_speed_degrees_per_second: float = 720.0,
+        max_coordinate_step: float | None = None, jump_ratio: float = 10.0,
+        min_key_interval_seconds: float = 0.0001,
+        max_key_interval_seconds: float = 1.0,
+        loop_angle_tolerance_degrees: float = 1.0,
+        loop_position_tolerance: float = 0.001) -> list[Diagnostic]:
+    """Diagnose animation timing, sampled steps, joint limits, and loop candidates."""
+    diagnostics: list[Diagnostic] = []
+    clips = data.get('clips', []) if isinstance(data, dict) else []
+    if not isinstance(clips, list):
+        return diagnostics
+
+    for clip_index, clip in enumerate(clips):
+        if not isinstance(clip, dict):
+            continue
+        duration = clip.get('duration')
+        duration_ok = finite_number(duration) and duration > 0
+        tracks = clip.get('tracks')
+        if not isinstance(tracks, list):
+            continue
+        loop_declared = clip.get('loop') is True
+        loop_eligible = bool(tracks) and duration_ok
+        track_records: list[tuple[int, list[dict], bool]] = []
+
+        for track_index, track in enumerate(tracks):
+            if not isinstance(track, dict):
+                loop_eligible = False
+                continue
+            keys = track.get('keys')
+            if not isinstance(keys, list) or not keys or not all(isinstance(key, dict) for key in keys):
+                loop_eligible = False
+                continue
+            track_path = f'clips[{clip_index}].tracks[{track_index}]'
+            valid_keys = [key for key in keys if finite_number(key.get('time'))]
+            times = [key['time'] for key in valid_keys]
+            strictly_ordered = (
+                len(valid_keys) == len(keys)
+                and all(times[index] < times[index + 1] for index in range(len(times) - 1))
+            )
+            if not strictly_ordered:
+                loop_eligible = False
+                track_records.append((track_index, keys, False))
+                continue
+
+            positions: dict[int, tuple[float, float, float]] = {}
+            for key_index, key in enumerate(keys):
+                if 'position' in key:
+                    position = _vector3(key['position'])
+                    if position is None:
+                        diagnostics.append(Diagnostic(
+                            'error', 'invalid_animation_position',
+                            f'{track_path}.keys[{key_index}].position',
+                            'Animated position must contain three finite numeric coordinates.',
+                            'Provide [x, y, z] coordinates in consistent units or remove the optional position field.',
+                        ))
+                        loop_eligible = False
+                    else:
+                        positions[key_index] = position
+
+            angle_steps: list[float] = []
+            coordinate_steps: list[float] = []
+            track_loop_ok = True
+            for key_index in range(1, len(keys)):
+                previous, current = keys[key_index - 1], keys[key_index]
+                interval = current['time'] - previous['time']
+                previous_path = f'{track_path}.keys[{key_index - 1}]'
+                current_path = f'{track_path}.keys[{key_index}]'
+                if interval < min_key_interval_seconds:
+                    diagnostics.append(Diagnostic(
+                        'warning', 'short_key_interval', f'{current_path}.time',
+                        f'Keyframe interval {interval:.6g}s is below the configured minimum '
+                        f'{min_key_interval_seconds:.6g}s.',
+                        'Review whether the close keyframes are intentional or adjust --min-key-interval.',
+                    ))
+                if interval > max_key_interval_seconds:
+                    diagnostics.append(Diagnostic(
+                        'warning', 'long_key_interval', f'{current_path}.time',
+                        f'Keyframe interval {interval:.6g}s exceeds the configured maximum '
+                        f'{max_key_interval_seconds:.6g}s.',
+                        'Add samples if the gap is unintended, or raise --max-key-interval for sparse animation.',
+                    ))
+
+                before_rotation, after_rotation = previous.get('rotation'), current.get('rotation')
+                if finite_number(before_rotation) and finite_number(after_rotation):
+                    angle_step = abs(after_rotation - before_rotation)
+                    angle_steps.append(angle_step)
+                    angular_speed = angle_step / interval if interval > 0 else math.inf
+                    if angle_step > max_angular_step_degrees:
+                        diagnostics.append(Diagnostic(
+                            'warning', 'angular_step', f'{current_path}.rotation',
+                            f'Rotation changes by {angle_step:.6g} degrees between adjacent keys.',
+                            'Inspect the neighboring samples and joint limits; adjust --max-angular-step-degrees '
+                            'if this motion is intentional.',
+                        ))
+                    if angular_speed > max_angular_speed_degrees_per_second:
+                        diagnostics.append(Diagnostic(
+                            'warning', 'angular_speed', f'{current_path}.rotation',
+                            f'Sampled angular speed is {angular_speed:.6g} degrees per second.',
+                            'Review the timing and interpolation; adjust --max-angular-speed-degrees-per-second '
+                            'for intentionally fast motion.',
+                        ))
+                else:
+                    track_loop_ok = False
+
+                if key_index - 1 in positions and key_index in positions:
+                    distance = _coordinate_distance(positions[key_index - 1], positions[key_index])
+                    coordinate_steps.append(distance)
+                    if max_coordinate_step is not None and distance > max_coordinate_step:
+                        diagnostics.append(Diagnostic(
+                            'warning', 'coordinate_step', f'{current_path}.position',
+                            f'Position changes by {distance:.6g} units between adjacent keys.',
+                            'Check the sampled coordinates and units, or adjust --max-coordinate-step.',
+                        ))
+
+            if len(angle_steps) >= 3:
+                median_step = statistics.median(angle_steps)
+                for step_index, angle_step in enumerate(angle_steps):
+                    if ((median_step > 0 and angle_step > median_step * jump_ratio)
+                            or (median_step == 0 and angle_step > 0)):
+                        diagnostics.append(Diagnostic(
+                            'warning', 'angular_step_outlier',
+                            f'{track_path}.keys[{step_index + 1}].rotation',
+                            f'Rotation step {angle_step:.6g} degrees is an outlier relative to '
+                            f'the track median {median_step:.6g} degrees.',
+                            'Review this interval against neighboring samples; adjust --jump-ratio '
+                            'for tracks with intentionally uneven motion.',
+                        ))
+            if len(coordinate_steps) >= 3:
+                median_distance = statistics.median(coordinate_steps)
+                for step_index, distance in enumerate(coordinate_steps):
+                    if ((median_distance > 0 and distance > median_distance * jump_ratio)
+                            or (median_distance == 0 and distance > 0)):
+                        diagnostics.append(Diagnostic(
+                            'warning', 'coordinate_step_outlier',
+                            f'{track_path}.keys[{step_index + 1}].position',
+                            f'Position step {distance:.6g} units is an outlier relative to '
+                            f'the track median {median_distance:.6g} units.',
+                            'Review this coordinate transition and units, or adjust --jump-ratio.',
+                        ))
+
+            if duration_ok and keys:
+                first_time, last_time = keys[0]['time'], keys[-1]['time']
+                if first_time > 0 or last_time < duration:
+                    diagnostics.append(Diagnostic(
+                        'info', 'track_duration_coverage', track_path,
+                        f'Track covers {first_time:.6g}s to {last_time:.6g}s of a {duration:.6g}s clip.',
+                        'Confirm that the track is intended to hold or be absent outside its sampled interval.',
+                    ))
+                    if loop_declared:
+                        track_loop_ok = False
+                        diagnostics.append(Diagnostic(
+                            'warning', 'loop_duration_coverage', track_path,
+                            'Declared looping track does not include keys at both clip boundaries.',
+                            'Add boundary keys or remove the loop declaration if this track should not span the loop.',
+                        ))
+            if not track_loop_ok:
+                loop_eligible = False
+            track_records.append((track_index, keys, track_loop_ok))
+
+        if clip.get('loop') is False or not loop_eligible:
+            continue
+        clip_loop_ok = True
+        for track_index, keys, track_loop_ok in track_records:
+            if not track_loop_ok or not keys:
+                clip_loop_ok = False
+                continue
+            track_path = f'clips[{clip_index}].tracks[{track_index}]'
+            first, last = keys[0], keys[-1]
+            if (not finite_number(first.get('time')) or not finite_number(last.get('time'))
+                    or first['time'] > 0.001 or abs(last['time'] - duration) > 0.001):
+                clip_loop_ok = False
+                if loop_declared:
+                    diagnostics.append(Diagnostic(
+                        'warning', 'loop_boundary_gap', track_path,
+                        'Loop endpoints do not coincide with the start and end of the clip.',
+                        'Add keys at the clip boundaries or review whether the clip is intended to loop.',
+                    ))
+                continue
+            first_rotation, last_rotation = first.get('rotation'), last.get('rotation')
+            if (not finite_number(first_rotation) or not finite_number(last_rotation)
+                    or _loop_angle_distance(first_rotation, last_rotation) > loop_angle_tolerance_degrees):
+                clip_loop_ok = False
+                if loop_declared:
+                    diagnostics.append(Diagnostic(
+                        'warning', 'loop_rotation_discontinuity',
+                        f'{track_path}.keys[{len(keys) - 1}].rotation',
+                        'The first and last key rotations do not meet the configured loop tolerance.',
+                        'Compare the boundary rotations or increase --loop-angle-tolerance when the step is intended.',
+                    ))
+            first_position = _vector3(first.get('position')) if 'position' in first else None
+            last_position = _vector3(last.get('position')) if 'position' in last else None
+            if (first_position is not None and last_position is not None
+                    and _coordinate_distance(first_position, last_position) > loop_position_tolerance):
+                clip_loop_ok = False
+                if loop_declared:
+                    diagnostics.append(Diagnostic(
+                        'warning', 'loop_position_discontinuity',
+                        f'{track_path}.keys[{len(keys) - 1}].position',
+                        'The first and last key positions do not meet the configured loop tolerance.',
+                        'Compare the boundary positions or increase --loop-position-tolerance when the step is intended.',
+                    ))
+        if clip_loop_ok:
+            code = 'loop_endpoints_match' if loop_declared else 'loop_candidate'
+            reason = (
+                'Declared loop tracks have matching sampled boundary values.'
+                if loop_declared else
+                'Clip boundary samples match; this is a loop candidate, not proof of seamless interpolation.'
+            )
+            diagnostics.append(Diagnostic(
+                'info', code, f'clips[{clip_index}]',
+                reason,
+                'Review interpolation and any unsampled motion at the boundary before treating the clip as seamless.',
+            ))
+    return diagnostics
+
+
 def _validate_analysis_options(
         min_parent_child_ratio: float, max_parent_child_ratio: float,
         max_depth: int, symmetry_tolerance: float,
-        position_tolerance: float, symmetry_axis: str) -> None:
+        position_tolerance: float, symmetry_axis: str,
+        max_angular_step_degrees: float = 120.0,
+        max_angular_speed_degrees_per_second: float = 720.0,
+        max_coordinate_step: float | None = None, jump_ratio: float = 10.0,
+        min_key_interval_seconds: float = 0.0001,
+        max_key_interval_seconds: float = 1.0,
+        loop_angle_tolerance_degrees: float = 1.0,
+        loop_position_tolerance: float = 0.001) -> None:
     if (not finite_number(min_parent_child_ratio) or min_parent_child_ratio <= 0
             or not finite_number(max_parent_child_ratio)
             or max_parent_child_ratio <= min_parent_child_ratio):
@@ -287,17 +531,43 @@ def _validate_analysis_options(
         raise ValueError('symmetry and position tolerances must be finite and non-negative')
     if symmetry_axis not in ('x', 'y', 'z'):
         raise ValueError('symmetry axis must be x, y, or z')
+    if (not finite_number(max_angular_step_degrees) or max_angular_step_degrees < 0
+            or not finite_number(max_angular_speed_degrees_per_second)
+            or max_angular_speed_degrees_per_second < 0):
+        raise ValueError('angular step and speed thresholds must be finite and non-negative')
+    if (max_coordinate_step is not None
+            and (not finite_number(max_coordinate_step) or max_coordinate_step < 0)):
+        raise ValueError('maximum coordinate step must be finite and non-negative')
+    if not finite_number(jump_ratio) or jump_ratio <= 1:
+        raise ValueError('jump ratio must be finite and greater than 1')
+    if (not finite_number(min_key_interval_seconds) or min_key_interval_seconds < 0
+            or not finite_number(max_key_interval_seconds)
+            or max_key_interval_seconds <= min_key_interval_seconds):
+        raise ValueError('key interval thresholds must be finite, non-negative, and increasing')
+    if (not finite_number(loop_angle_tolerance_degrees) or loop_angle_tolerance_degrees < 0
+            or not finite_number(loop_position_tolerance) or loop_position_tolerance < 0):
+        raise ValueError('loop tolerances must be finite and non-negative')
 
 
 def analyze(
         data: Any, *, min_parent_child_ratio: float = 0.1,
         max_parent_child_ratio: float = 10.0, max_depth: int = 64,
         symmetry_tolerance: float = 0.05, position_tolerance: float = 0.001,
-        symmetry_axis: str = 'x') -> AnalysisResult:
+        symmetry_axis: str = 'x', max_angular_step_degrees: float = 120.0,
+        max_angular_speed_degrees_per_second: float = 720.0,
+        max_coordinate_step: float | None = None, jump_ratio: float = 10.0,
+        min_key_interval_seconds: float = 0.0001,
+        max_key_interval_seconds: float = 1.0,
+        loop_angle_tolerance_degrees: float = 1.0,
+        loop_position_tolerance: float = 0.001) -> AnalysisResult:
     """Analyze v1 rig structure and available optional bone metadata without mutation."""
     _validate_analysis_options(
         min_parent_child_ratio, max_parent_child_ratio, max_depth,
         symmetry_tolerance, position_tolerance, symmetry_axis,
+        max_angular_step_degrees, max_angular_speed_degrees_per_second,
+        max_coordinate_step, jump_ratio, min_key_interval_seconds,
+        max_key_interval_seconds, loop_angle_tolerance_degrees,
+        loop_position_tolerance,
     )
 
     diagnostics: list[Diagnostic] = []
@@ -306,6 +576,29 @@ def analyze(
             'error', 'validation_error', issue.path, issue.message,
             _validation_recommendation(issue),
         ))
+    diagnostics.extend(analyze_animation(
+        data,
+        max_angular_step_degrees=max_angular_step_degrees,
+        max_angular_speed_degrees_per_second=max_angular_speed_degrees_per_second,
+        max_coordinate_step=max_coordinate_step, jump_ratio=jump_ratio,
+        min_key_interval_seconds=min_key_interval_seconds,
+        max_key_interval_seconds=max_key_interval_seconds,
+        loop_angle_tolerance_degrees=loop_angle_tolerance_degrees,
+        loop_position_tolerance=loop_position_tolerance,
+    ))
+
+    clips_data = data.get('clips', []) if isinstance(data, dict) else []
+    clips_count = len(clips_data) if isinstance(clips_data, list) else 0
+    animation_tracks = sum(
+        len(clip.get('tracks', []))
+        for clip in clips_data if isinstance(clip, dict) and isinstance(clip.get('tracks', []), list)
+    ) if isinstance(clips_data, list) else 0
+    animation_keys = sum(
+        len(track.get('keys', []))
+        for clip in clips_data if isinstance(clip, dict) and isinstance(clip.get('tracks', []), list)
+        for track in clip.get('tracks', [])
+        if isinstance(track, dict) and isinstance(track.get('keys', []), list)
+    ) if isinstance(clips_data, list) else 0
 
     bones = data.get('bones') if isinstance(data, dict) else None
     if not isinstance(bones, list):
@@ -314,6 +607,8 @@ def analyze(
             'max_children': 0, 'proportion_pairs_analyzed': 0,
             'proportion_pairs_skipped_zero_parent': 0,
             'rotation_limits': 0, 'symmetry_pairs': 0,
+            'clips': clips_count, 'animation_tracks': animation_tracks,
+            'keyframes': animation_keys,
         })
 
     by_name: dict[str, dict] = {}
@@ -546,6 +841,9 @@ def analyze(
         'proportion_pairs_skipped_zero_parent': ratio_pairs_skipped,
         'rotation_limits': rotation_limits_count,
         'symmetry_pairs': symmetry_pairs,
+        'clips': clips_count,
+        'animation_tracks': animation_tracks,
+        'keyframes': animation_keys,
     }
     return AnalysisResult(diagnostics, summary)
 
@@ -936,6 +1234,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument('--symmetry-tolerance', type=float, default=0.05)
     parser.add_argument('--position-tolerance', type=float, default=0.001)
     parser.add_argument('--symmetry-axis', choices=('x', 'y', 'z'), default='x')
+    parser.add_argument('--max-angular-step-degrees', type=float, default=120.0)
+    parser.add_argument('--max-angular-speed-degrees-per-second', type=float, default=720.0)
+    parser.add_argument('--max-coordinate-step', type=float)
+    parser.add_argument('--jump-ratio', type=float, default=10.0)
+    parser.add_argument('--min-key-interval-seconds', type=float, default=0.0001)
+    parser.add_argument('--max-key-interval-seconds', type=float, default=1.0)
+    parser.add_argument('--loop-angle-tolerance-degrees', type=float, default=1.0)
+    parser.add_argument('--loop-position-tolerance', type=float, default=0.001)
     args = parser.parse_args(argv)
     if args.dry_run and not args.fix:
         parser.error('--dry-run requires --fix')
@@ -945,6 +1251,11 @@ def main(argv: list[str] | None = None) -> int:
                 args.min_parent_child_ratio, args.max_parent_child_ratio,
                 args.max_depth, args.symmetry_tolerance,
                 args.position_tolerance, args.symmetry_axis,
+                args.max_angular_step_degrees,
+                args.max_angular_speed_degrees_per_second,
+                args.max_coordinate_step, args.jump_ratio,
+                args.min_key_interval_seconds, args.max_key_interval_seconds,
+                args.loop_angle_tolerance_degrees, args.loop_position_tolerance,
             )
         except ValueError as exc:
             parser.error(str(exc))
@@ -961,7 +1272,8 @@ def main(argv: list[str] | None = None) -> int:
                 {'bones': 0, 'edges': 0, 'roots': 0, 'max_depth': None,
                  'max_children': 0, 'proportion_pairs_analyzed': 0,
                  'proportion_pairs_skipped_zero_parent': 0,
-                 'rotation_limits': 0, 'symmetry_pairs': 0},
+                 'rotation_limits': 0, 'symmetry_pairs': 0,
+                 'clips': 0, 'animation_tracks': 0, 'keyframes': 0},
             )
             _print_analysis(result, as_json=args.json)
             return 2
@@ -974,6 +1286,13 @@ def main(argv: list[str] | None = None) -> int:
                 max_parent_child_ratio=args.max_parent_child_ratio, max_depth=args.max_depth,
                 symmetry_tolerance=args.symmetry_tolerance,
                 position_tolerance=args.position_tolerance, symmetry_axis=args.symmetry_axis,
+                max_angular_step_degrees=args.max_angular_step_degrees,
+                max_angular_speed_degrees_per_second=args.max_angular_speed_degrees_per_second,
+                max_coordinate_step=args.max_coordinate_step, jump_ratio=args.jump_ratio,
+                min_key_interval_seconds=args.min_key_interval_seconds,
+                max_key_interval_seconds=args.max_key_interval_seconds,
+                loop_angle_tolerance_degrees=args.loop_angle_tolerance_degrees,
+                loop_position_tolerance=args.loop_position_tolerance,
             )
             _print_analysis(result, as_json=args.json)
             return 1 if any(item.severity == 'error' for item in result.diagnostics) else 0

@@ -1,6 +1,6 @@
 # NEOSADA Rig Tools
 
-**Version 0.3.0 Stage 1** - independent rig and animation data validator, analyzer, and conservative repair tool.
+**Version 0.3.0 Stages 1-2** - independent rig and animation data validator, analyzer, and conservative repair tool.
 
 A small command-line utility for checking skeletal hierarchies and rotation keyframes before import into an animation pipeline. It uses only the Python standard library and does not include or use source code, assets, or runtime components from NEOSADA ENGINE or any third-party proprietary product.
 
@@ -70,6 +70,25 @@ Analysis covers:
 - Existing `rotation_limits`, paired mirrored limits, and unusually wide ranges. Joint-axis conventions may differ, so paired-limit findings are warnings to review, not automatic corrections.
 
 The core v1 validator continues to ignore unknown fields. `--analyze` recognizes the optional `position` extension without changing the JSON v1 schema or the existing `--fix` behavior.
+
+## Animation diagnostics
+
+The same read-only `--analyze` command inspects clip tracks and keyframes. Existing checks for finite values, increasing times, clip bounds, and joint limits come from the v0.2 validator and are reported once with targeted recommendations.
+
+```sh
+python rig_tools.py animation.json --analyze --json \
+  --max-angular-step-degrees 100 \
+  --max-angular-speed-degrees-per-second 500 \
+  --max-coordinate-step 2 \
+  --min-key-interval-seconds 0.0005 \
+  --max-key-interval-seconds 0.75
+```
+
+Animation analysis can report large adjacent rotation changes and angular speeds, optional animated coordinate jumps, unusually short/long key intervals, incomplete track coverage of the clip duration, and loop discontinuities. Relative jump outliers are considered when a track has at least three transitions and are controlled by `--jump-ratio`.
+
+The v1 `rotation` key remains a scalar in degrees. An optional keyframe field `position: [x, y, z]` enables coordinate-jump and loop-position checks; values use the rig's own coordinate units. An optional clip field `"loop": true` asks diagnostics to check sampled boundary continuity. Without that declaration, matching first/last samples are reported only as a **loop candidate**. Endpoint matching does not prove continuity of interpolation or unsampled motion.
+
+Defaults are `120` degrees per angular step, `720` degrees/second, `0.0001` seconds minimum interval, `1` second maximum interval, `10` for relative jump ratio, `1` degree loop-angle tolerance, and `0.001` coordinate-unit loop-position tolerance. `--max-coordinate-step` has no absolute default because coordinate units are user-defined. Threshold findings are warnings, not automatic fixes; joint-limit violations are the existing validator's errors and are not duplicated by this analysis.
 
 ## Automatic repair mode
 

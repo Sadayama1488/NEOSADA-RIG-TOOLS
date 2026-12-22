@@ -2,12 +2,15 @@
 
 All notable changes to NEOSADA Rig Tools are documented in this file.
 
-## [0.3.0 Stage 1] - Unreleased
+## [0.3.0 Stages 1-2] - Unreleased
 
 ### Added
 - Added read-only `--analyze` text and JSON reports with errors, warnings, and informational findings.
 - Added hierarchy metrics, isolated-root notices, configurable parent-child proportions, naming-convention-based symmetry pairing, optional position checks, and rotation-limit diagnostics.
 - Added tests for each Stage 1 analyzer feature and CLI output while retaining all 47 v0.2 tests.
+- Added animation diagnostics for angular/coordinate jumps, timing intervals, track duration coverage, joint-limit recommendations, and loop candidates/discontinuities.
+- Added read-only optional keyframe positions and clip loop metadata support without changing the v1 validator schema.
+- Added tests for Stage 2 timing, jump, limit reuse, loop handling, and CLI immutability.
 
 ### Compatibility
 - Kept JSON format v1, the existing validator and repair APIs, and `--fix` behavior unchanged.
