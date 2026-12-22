@@ -272,12 +272,10 @@ def _bone_position(bone: dict) -> tuple[float, float, float] | None:
     return position[0], position[1], position[2]
 
 
-def analyze(
-        data: Any, *, min_parent_child_ratio: float = 0.1,
-        max_parent_child_ratio: float = 10.0, max_depth: int = 64,
-        symmetry_tolerance: float = 0.05, position_tolerance: float = 0.001,
-        symmetry_axis: str = 'x') -> AnalysisResult:
-    """Analyze v1 rig structure and available optional bone metadata without mutation."""
+def _validate_analysis_options(
+        min_parent_child_ratio: float, max_parent_child_ratio: float,
+        max_depth: int, symmetry_tolerance: float,
+        position_tolerance: float, symmetry_axis: str) -> None:
     if (not finite_number(min_parent_child_ratio) or min_parent_child_ratio <= 0
             or not finite_number(max_parent_child_ratio)
             or max_parent_child_ratio <= min_parent_child_ratio):
@@ -289,6 +287,18 @@ def analyze(
         raise ValueError('symmetry and position tolerances must be finite and non-negative')
     if symmetry_axis not in ('x', 'y', 'z'):
         raise ValueError('symmetry axis must be x, y, or z')
+
+
+def analyze(
+        data: Any, *, min_parent_child_ratio: float = 0.1,
+        max_parent_child_ratio: float = 10.0, max_depth: int = 64,
+        symmetry_tolerance: float = 0.05, position_tolerance: float = 0.001,
+        symmetry_axis: str = 'x') -> AnalysisResult:
+    """Analyze v1 rig structure and available optional bone metadata without mutation."""
+    _validate_analysis_options(
+        min_parent_child_ratio, max_parent_child_ratio, max_depth,
+        symmetry_tolerance, position_tolerance, symmetry_axis,
+    )
 
     diagnostics: list[Diagnostic] = []
     for issue in validate(data):
@@ -931,11 +941,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error('--dry-run requires --fix')
     if args.analyze:
         try:
-            analyze(
-                {}, min_parent_child_ratio=args.min_parent_child_ratio,
-                max_parent_child_ratio=args.max_parent_child_ratio, max_depth=args.max_depth,
-                symmetry_tolerance=args.symmetry_tolerance,
-                position_tolerance=args.position_tolerance, symmetry_axis=args.symmetry_axis,
+            _validate_analysis_options(
+                args.min_parent_child_ratio, args.max_parent_child_ratio,
+                args.max_depth, args.symmetry_tolerance,
+                args.position_tolerance, args.symmetry_axis,
             )
         except ValueError as exc:
             parser.error(str(exc))
