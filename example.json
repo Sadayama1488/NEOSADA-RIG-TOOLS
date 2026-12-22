@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "bones": [
+    {"name": "root", "parent": null, "length": 0},
+    {"name": "upper_arm", "parent": "root", "length": 0.4, "rotation_limits": [-90, 90]},
+    {"name": "forearm", "parent": "upper_arm", "length": 0.3, "rotation_limits": [0, 130]}
+  ],
+  "clips": [
+    {"name": "wave", "duration": 1.0, "tracks": [
+      {"bone": "upper_arm", "keys": [{"time": 0, "rotation": 0}, {"time": 0.5, "rotation": 45}, {"time": 1, "rotation": 0}]},
+      {"bone": "forearm", "keys": [{"time": 0, "rotation": 20}, {"time": 0.5, "rotation": 95}, {"time": 1, "rotation": 20}]}
+    ]}
+  ]
+}
